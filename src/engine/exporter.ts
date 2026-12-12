@@ -112,8 +112,18 @@ function audioEncoderConfig(codec: AudioCodecPlan['encoderCodec']) {
   };
 }
 
-/** Resultado del sondeo de codificadores (se cachea por sesión). */
-const audioEncoderSupport = new Map<string, boolean>();
+/** Resultado del sondeo de codificadores (se cachea por sesión y por implementación de AudioEncoder). */
+const audioEncoderSupportByImpl = new WeakMap<typeof AudioEncoder, Map<string, boolean>>();
+
+function getAudioEncoderSupportCache(): Map<string, boolean> | null {
+  if (typeof AudioEncoder === 'undefined') return null;
+  let cache = audioEncoderSupportByImpl.get(AudioEncoder);
+  if (!cache) {
+    cache = new Map<string, boolean>();
+    audioEncoderSupportByImpl.set(AudioEncoder, cache);
+  }
+  return cache;
+}
 
 /**
  * Comprueba de verdad que AudioEncoder puede codificar este códec.
@@ -124,19 +134,20 @@ const audioEncoderSupport = new Map<string, boolean>();
  * codifica una trama de silencio y se espera al `flush`.
  */
 async function canEncodeAudio(codec: AudioCodecPlan['encoderCodec']): Promise<boolean> {
-  const cached = audioEncoderSupport.get(codec);
-  if (cached !== undefined) return cached;
   if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') return false;
+  const audioEncoderSupport = getAudioEncoderSupportCache();
+  const cached = audioEncoderSupport?.get(codec);
+  if (cached !== undefined) return cached;
 
   const config = audioEncoderConfig(codec);
   try {
     const support = await AudioEncoder.isConfigSupported(config);
     if (!support.supported) {
-      audioEncoderSupport.set(codec, false);
+      audioEncoderSupport?.set(codec, false);
       return false;
     }
   } catch {
-    audioEncoderSupport.set(codec, false);
+    audioEncoderSupport?.set(codec, false);
     return false;
   }
 
@@ -179,7 +190,7 @@ async function canEncodeAudio(codec: AudioCodecPlan['encoderCodec']): Promise<bo
     setTimeout(() => finish(false), 3000);
   });
 
-  audioEncoderSupport.set(codec, works);
+  audioEncoderSupport?.set(codec, works);
   return works;
 }
 

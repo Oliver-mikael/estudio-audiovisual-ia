@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Estudio Audiovisual Inteligente</string>
+    <string name="title_activity_main">Estudio Audiovisual Inteligente</string>
+    <string name="package_name">com.estudioaudiovisual.app</string>
+    <string name="custom_url_scheme">com.estudioaudiovisual.app</string>
+</resources>

@@ -306,6 +306,9 @@ describe('Fase F: Integración nativa Capacitor Android', () => {
     const ciWorkflow = fs.readFileSync(ciWorkflowPath, 'utf8');
     expect(ciWorkflow).toContain("java-version: '21'");
     expect(ciWorkflow).toContain('platforms;android-36');
+    expect(ciWorkflow).toContain('apt-get install -y ffmpeg');
+    expect(ciWorkflow).toContain('ffmpeg -version');
+    expect(ciWorkflow).toContain('ffprobe -version');
     expect(ciWorkflow).toContain('npx cap sync android');
     expect(ciWorkflow).toContain('./gradlew assembleDebug');
     expect(ciWorkflow).toContain('android/app/build/outputs/apk/debug/app-debug.apk');

@@ -66,6 +66,13 @@ jobs:
           npx tsc --noEmit
           npx eslint src
 
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
       - name: Run automated test suite
         run: npm test
 
@@ -74,8 +81,24 @@ jobs:
 
       - name: Ensure Capacitor Android project & sync assets
         run: |
-          if [ ! -d "android" ]; then
+          if [ ! -f "android/gradlew" ]; then
+            if [ -d "android" ]; then
+              mkdir -p /tmp/android-preserve
+              [ -f android/app/src/main/AndroidManifest.xml ] && cp android/app/src/main/AndroidManifest.xml /tmp/android-preserve/AndroidManifest.xml
+              [ -f android/app/src/main/res/xml/file_paths.xml ] && cp android/app/src/main/res/xml/file_paths.xml /tmp/android-preserve/file_paths.xml
+              [ -f android/app/build.gradle ] && cp android/app/build.gradle /tmp/android-preserve/build.gradle
+              rm -rf android
+            fi
             npx cap add android
+            if [ -d "/tmp/android-preserve" ]; then
+              [ -f /tmp/android-preserve/AndroidManifest.xml ] && cp /tmp/android-preserve/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+              if [ -f /tmp/android-preserve/file_paths.xml ]; then
+                mkdir -p android/app/src/main/res/xml
+                cp /tmp/android-preserve/file_paths.xml android/app/src/main/res/xml/file_paths.xml
+              fi
+              [ -f /tmp/android-preserve/build.gradle ] && cp /tmp/android-preserve/build.gradle android/app/build.gradle
+              rm -rf /tmp/android-preserve
+            fi
           fi
           npx cap sync android
           chmod +x android/gradlew
