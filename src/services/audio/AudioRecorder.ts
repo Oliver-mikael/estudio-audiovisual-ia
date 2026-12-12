@@ -7,7 +7,7 @@ export class AudioRecorder {
   private audioStream: MediaStream | null = null;
   private recordedChunks: Blob[] = [];
   private startTime: number = 0;
-  private timerInterval: any = null;
+  private timerInterval: ReturnType<typeof setInterval> | null = null;
 
   private onUpdateCallback?: (session: VoiceRecordingSession) => void;
 
@@ -16,7 +16,34 @@ export class AudioRecorder {
   }
 
   /**
-   * Request microphone permission and initialize MediaRecorder.
+   * Non-intrusive check of microphone permission state (never triggers a system prompt).
+   */
+  public async getMicrophonePermissionState(): Promise<'granted' | 'denied' | 'prompt' | 'unknown'> {
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+      return 'unknown';
+    }
+    try {
+      const status = await navigator.permissions.query({
+        name: 'microphone' as PermissionName,
+      });
+      if (status.state === 'granted' || status.state === 'denied' || status.state === 'prompt') {
+        return status.state;
+      }
+      return 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  private releaseStream(): void {
+    if (this.audioStream) {
+      this.audioStream.getTracks().forEach((track) => track.stop());
+      this.audioStream = null;
+    }
+  }
+
+  /**
+   * Request microphone permission ONLY when user starts recording and initialize MediaRecorder.
    */
   public async startRecording(): Promise<void> {
     if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
@@ -24,6 +51,17 @@ export class AudioRecorder {
     }
 
     try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Este dispositivo o WebView no soporta captura de audio por micrófono.');
+      }
+
+      const preCheckState = await this.getMicrophonePermissionState();
+      if (preCheckState === 'denied') {
+        throw new Error(
+          'El permiso de micrófono está revocado o bloqueado. Actívalo en Ajustes de Android > Aplicaciones > Estudio Audiovisual Inteligente > Permisos.'
+        );
+      }
+
       this.recordedChunks = [];
       this.audioStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -35,14 +73,19 @@ export class AudioRecorder {
 
       // Detect best supported MIME type
       let mimeType = 'audio/webm;codecs=opus';
-      if (!MediaRecorder.isTypeSupported(mimeType)) {
-        mimeType = 'audio/webm';
-      }
-      if (!MediaRecorder.isTypeSupported(mimeType)) {
-        mimeType = 'audio/mp4';
-      }
-      if (!MediaRecorder.isTypeSupported(mimeType)) {
-        mimeType = '';
+      if (typeof MediaRecorder !== 'undefined') {
+        if (!MediaRecorder.isTypeSupported(mimeType)) {
+          mimeType = 'audio/webm';
+        }
+        if (!MediaRecorder.isTypeSupported(mimeType)) {
+          mimeType = 'audio/mp4';
+        }
+        if (!MediaRecorder.isTypeSupported(mimeType)) {
+          mimeType = '';
+        }
+      } else {
+        this.releaseStream();
+        throw new Error('MediaRecorder no está disponible para grabar audio en este entorno.');
       }
 
       this.mediaRecorder = new MediaRecorder(
@@ -75,12 +118,30 @@ export class AudioRecorder {
         durationMs: 0,
         mimeType: this.mediaRecorder.mimeType || 'audio/webm',
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
+      this.releaseStream();
+      this.mediaRecorder = null;
       console.error('Error al acceder al micrófono:', err);
-      const errMsg =
-        err.name === 'NotAllowedError'
-          ? 'Permiso de micrófono denegado por el usuario.'
-          : err.message || 'Error inicializando grabador de audio.';
+      const errorObj = err instanceof Error ? err : null;
+      const errName = errorObj?.name || '';
+      let errMsg: string;
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        const currentState = await this.getMicrophonePermissionState();
+        errMsg =
+          currentState === 'denied'
+            ? 'Permiso de micrófono revocado o denegado permanentemente. Actívalo manualmente en los Ajustes de Android.'
+            : 'Permiso de micrófono denegado o cancelado. Puedes intentarlo de nuevo cuando estés listo para grabar.';
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        errMsg = 'No se detectó ningún micrófono disponible en el dispositivo.';
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        errMsg = 'El micrófono está ocupado por otra aplicación en este momento.';
+      } else if (errName === 'AbortError') {
+        errMsg = 'La solicitud de acceso al micrófono fue cancelada.';
+      } else if (errName === 'SecurityError') {
+        errMsg = 'Acceso al micrófono bloqueado por políticas de seguridad del WebView.';
+      } else {
+        errMsg = errorObj?.message || 'Error inicializando grabador de audio.';
+      }
       this.emitUpdate({
         isRecording: false,
         isPaused: false,
@@ -100,7 +161,10 @@ export class AudioRecorder {
       throw new Error('No hay una grabación de audio activa');
     }
 
-    clearInterval(this.timerInterval);
+    if (this.timerInterval) {
+      clearInterval(this.timerInterval);
+      this.timerInterval = null;
+    }
     const finalDurationMs = Date.now() - this.startTime;
 
     return new Promise((resolve, reject) => {
@@ -111,10 +175,7 @@ export class AudioRecorder {
           const url = URL.createObjectURL(blob);
 
           // Clean up stream tracks
-          if (this.audioStream) {
-            this.audioStream.getTracks().forEach((track) => track.stop());
-            this.audioStream = null;
-          }
+          this.releaseStream();
 
           const asset: MediaAsset = {
             id: `asset-rec-${Date.now()}`,
@@ -124,6 +185,7 @@ export class AudioRecorder {
             fileBlob: blob,
             mimeType,
             sizeBytes: blob.size,
+            durationSeconds: Math.max(0.25, Number((finalDurationMs / 1000).toFixed(3))),
             license: 'Grabación de voz original del usuario (Propietario)',
             provenance: 'Micrófono local en cliente',
             createdAt: Date.now(),
@@ -140,11 +202,13 @@ export class AudioRecorder {
 
           resolve({ blob, asset });
         } catch (err) {
+          this.releaseStream();
           reject(err);
         }
       };
 
       this.mediaRecorder!.onerror = (e) => {
+        this.releaseStream();
         reject(e);
       };
 

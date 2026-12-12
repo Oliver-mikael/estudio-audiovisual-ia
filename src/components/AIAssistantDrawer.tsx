@@ -2,7 +2,7 @@
 import React, { useState } from 'react';
 import { Project } from '../types';
 import { aiEngine, AVAILABLE_PROVIDERS } from '../services/ai/aiEngine';
-import { AIProviderId, AISecureCredentials } from '../services/ai/types';
+import { AIExecutionResult, AIParsedPayload, AIProviderId, AISecureCredentials } from '../services/ai/types';
 import {
   Sparkles,
   X,
@@ -21,7 +21,7 @@ interface AIAssistantDrawerProps {
   onClose: () => void;
   project: Project;
   currentSceneId?: string;
-  onApplyResult?: (task: string, data: any) => void;
+  onApplyResult?: (task: string, data?: AIParsedPayload) => void;
 }
 
 export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
@@ -41,7 +41,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [abortController, setAbortController] = useState<AbortController | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
-  const [lastResult, setLastResult] = useState<any>(null);
+  const [lastResult, setLastResult] = useState<AIExecutionResult | null>(null);
 
   const activeProvider = AVAILABLE_PROVIDERS.find((p) => p.id === providerId) || AVAILABLE_PROVIDERS[0];
   const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;

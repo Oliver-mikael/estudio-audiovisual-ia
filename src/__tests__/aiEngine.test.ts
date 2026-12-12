@@ -23,7 +23,7 @@ describe('Central Modular AI Engine (Fase 6C)', () => {
 
   it('ejecuta la tarea SUGGEST_NARRATIVE_ANGLES de forma offline con análisis contextual', async () => {
     const context = aiEngine.buildContextFromProject(DEMO_PROJECT);
-    const result = await aiEngine.executeTask({
+    const result = await aiEngine.executeTask<Array<{ title: string; hook: string }>>({
       task: 'SUGGEST_NARRATIVE_ANGLES',
       context,
       userPrompt: 'Proponer ángulos críticos para la historia del CERN y la World Wide Web',
@@ -32,9 +32,9 @@ describe('Central Modular AI Engine (Fase 6C)', () => {
     expect(result.success).toBe(true);
     expect(result.providerId).toBe('offline-heuristic');
     expect(Array.isArray(result.parsedData)).toBe(true);
-    expect(result.parsedData.length).toBeGreaterThanOrEqual(1);
-    expect(result.parsedData[0].title).toBeDefined();
-    expect(result.parsedData[0].hook).toBeDefined();
+    expect(result.parsedData!.length).toBeGreaterThanOrEqual(1);
+    expect(result.parsedData![0].title).toBeDefined();
+    expect(result.parsedData![0].hook).toBeDefined();
   });
 
   it('ejecuta la auditoría CRITIQUE_SCRIPT calculando cadencia y densidad de palabras', async () => {
@@ -59,7 +59,7 @@ describe('Central Modular AI Engine (Fase 6C)', () => {
 
     expect(result.success).toBe(true);
     expect(result.parsedData?.expandedNarration).toBeDefined();
-    expect(result.parsedData.expandedNarration.length).toBeGreaterThan(20);
+    expect(result.parsedData!.expandedNarration!.length).toBeGreaterThan(20);
   });
 
   it('recomienda movimientos de cámara y transiciones cinematográficas (RECOMMEND_CAMERA_AND_VISUALS)', async () => {

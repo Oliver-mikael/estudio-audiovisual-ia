@@ -48,7 +48,20 @@ export interface AIRequestOptions {
   onProgress?: (partialText: string) => void;
 }
 
-export interface AIExecutionResult<T = any> {
+export interface AIParsedPayload {
+  expandedNarration?: string;
+  estimatedWords?: number;
+  targetDuration?: number;
+  cameraMotion?: string;
+  transition?: string;
+  visualIntent?: string;
+  summary?: string;
+  balance?: string;
+  recommendations?: string[];
+  suggestedTags?: string[];
+}
+
+export interface AIExecutionResult<T = AIParsedPayload> {
   success: boolean;
   providerId: AIProviderId;
   modelName: string;

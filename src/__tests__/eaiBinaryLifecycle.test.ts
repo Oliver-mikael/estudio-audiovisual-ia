@@ -1,3 +1,4 @@
+import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { Project, MediaAsset, TimelineTrack } from '../types';
 import { createEAIPackage, restoreProjectFromEAI, validateAndParseEAIPackage } from '../services/storage/projectBackup';

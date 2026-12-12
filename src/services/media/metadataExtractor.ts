@@ -31,7 +31,8 @@ export class MetadataExtractor {
    */
   public static async extractImageMetadata(file: Blob): Promise<Partial<ExtractedMediaMetadata>> {
     return new Promise((resolve) => {
-      if (typeof window === 'undefined' || !(window as any).Image) {
+      const ImageCtor = typeof window !== 'undefined' ? window.Image : undefined;
+      if (!ImageCtor) {
         // Node / Headless test environment
         resolve({
           width: 1280,
@@ -43,7 +44,7 @@ export class MetadataExtractor {
       }
 
       const url = URL.createObjectURL(file);
-      const img = new (window as any).Image();
+      const img = new ImageCtor();
 
       img.onload = () => {
         const width = img.naturalWidth || img.width;
@@ -71,7 +72,9 @@ export class MetadataExtractor {
             ctx.drawImage(img, 0, 0, thumbWidth, thumbHeight);
             thumbnailUrl = canvas.toDataURL('image/jpeg', 0.8);
           }
-        } catch (_) {}
+        } catch {
+          // Thumbnail creation unsupported in headless environment
+        }
 
         URL.revokeObjectURL(url);
         resolve({
@@ -102,13 +105,16 @@ export class MetadataExtractor {
       video.muted = true;
       video.playsInline = true;
 
-      video.onloadedmetadata = () => {
-        const durationSeconds = video.duration || 0;
-        // Seek slightly into video to capture meaningful thumbnail
-        video.currentTime = Math.min(0.5, durationSeconds / 2);
+      let settled = false;
+      const finish = (meta: Partial<ExtractedMediaMetadata>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        URL.revokeObjectURL(url);
+        resolve(meta);
       };
 
-      video.onseeked = () => {
+      const captureThumbnailAndFinish = () => {
         let thumbnailUrl: string | undefined;
         try {
           const canvas = document.createElement('canvas');
@@ -124,23 +130,47 @@ export class MetadataExtractor {
             ctx.drawImage(video, 0, 0, thumbWidth, thumbHeight);
             thumbnailUrl = canvas.toDataURL('image/jpeg', 0.8);
           }
-        } catch (_) {}
+        } catch {
+          // Video frame capture unsupported
+        }
 
-        URL.revokeObjectURL(url);
-        resolve({
-          width: video.videoWidth,
-          height: video.videoHeight,
-          durationSeconds: video.duration || 0,
+        finish({
+          width: video.videoWidth || undefined,
+          height: video.videoHeight || undefined,
+          durationSeconds: Number.isFinite(video.duration) ? video.duration : 0,
           aspectRatio: video.videoWidth ? `${video.videoWidth}:${video.videoHeight}` : '16:9',
           thumbnailUrl,
         });
       };
 
-      video.onerror = () => {
-        URL.revokeObjectURL(url);
-        resolve({});
+      const timeoutId = setTimeout(() => {
+        if (video.videoWidth || video.duration) {
+          captureThumbnailAndFinish();
+        } else {
+          finish({});
+        }
+      }, 5000);
+
+      video.onloadedmetadata = () => {
+        const durationSeconds = Number.isFinite(video.duration) ? video.duration : 0;
+        const target = Math.min(0.5, durationSeconds / 2);
+        if (target <= 0.01) {
+          if (video.readyState >= 2) {
+            captureThumbnailAndFinish();
+          } else {
+            video.addEventListener('loadeddata', captureThumbnailAndFinish, { once: true });
+          }
+          return;
+        }
+        try {
+          video.currentTime = target;
+        } catch {
+          captureThumbnailAndFinish();
+        }
       };
 
+      video.onseeked = captureThumbnailAndFinish;
+      video.onerror = () => finish({});
       video.src = url;
     });
   }
@@ -167,7 +197,7 @@ export class MetadataExtractor {
       return {
         durationSeconds,
       };
-    } catch (_) {
+    } catch {
       return {};
     }
   }

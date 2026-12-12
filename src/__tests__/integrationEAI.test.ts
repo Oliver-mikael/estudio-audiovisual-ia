@@ -10,8 +10,8 @@ import {
 import { Project, MediaAsset } from '../types';
 
 // Mock storage state to verify non-destructive isolation
-let mockProjectsDb = new Map<string, Project>();
-let mockAssetsDb = new Map<string, MediaAsset>();
+const mockProjectsDb = new Map<string, Project>();
+const mockAssetsDb = new Map<string, MediaAsset>();
 
 vi.mock('../services/storage/db', () => ({
   saveProjectToStorage: vi.fn().mockImplementation(async (project: Project) => {

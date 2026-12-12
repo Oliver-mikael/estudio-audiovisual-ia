@@ -124,7 +124,8 @@ export class MediaImporter {
         isDuplicate: false,
         status: 'imported',
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const errorMessage = err instanceof Error ? err.message : undefined;
       return {
         asset: {
           id: `error-${Date.now()}`,
@@ -139,7 +140,7 @@ export class MediaImporter {
         },
         isDuplicate: false,
         status: 'error',
-        errorMessage: err.message || 'Error procesando el archivo.',
+        errorMessage: errorMessage || 'Error procesando el archivo.',
       };
     }
   }

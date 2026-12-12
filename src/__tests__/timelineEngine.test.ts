@@ -189,4 +189,80 @@ describe('Auditoría y Pruebas Unitarias Fase 7C — TimelineEngine & UndoRedoMa
     const redoneTo1 = manager.redo(undoneToInitial!);
     expect(redoneTo1?.timeline?.tracks[0].clips.find((c) => c.id === 'clip-v1-scene-01')?.startMs).toBe(3000);
   });
+
+  it('11. syncScenesFromTimeline preserva duraciones sub-segundo sin redondear a enteros', () => {
+    const initialized = TimelineEngine.ensureTimeline({
+      ...sampleProject,
+      script: {
+        ...sampleProject.script,
+        scenes: [
+          {
+            ...sampleProject.script.scenes[0],
+            durationSeconds: 0.45,
+          },
+          {
+            ...sampleProject.script.scenes[1],
+            durationSeconds: 1.5015,
+          },
+        ],
+      },
+    });
+    const synced = TimelineEngine.syncScenesFromTimeline(initialized);
+    expect(synced.script.scenes[0].durationSeconds).toBeCloseTo(0.45, 3);
+    expect(synced.script.scenes[1].durationSeconds).toBeCloseTo(1.502, 3);
+  });
+
+  it('12. UndoRedoManager conserva File (nombre/tipo) y Blob y permite hidratación/exportación', async () => {
+    const { cloneProjectSnapshot } = await import('../services/timeline/timelineEngine');
+    const realFile = new File([new Uint8Array([1, 2, 3])], 'entrevista.mp4', { type: 'video/mp4' });
+    const rawBlob = new Blob([new Uint8Array([9, 8, 7])], { type: 'image/png' });
+    const withMedia: Project = {
+      ...sampleProject,
+      mediaAssets: [
+        {
+          id: 'f1',
+          name: 'entrevista.mp4',
+          type: 'video',
+          url: '',
+          fileBlob: realFile,
+          mimeType: 'video/mp4',
+          sizeBytes: 3,
+          license: 'Owned',
+          provenance: 'Local',
+          createdAt: 1,
+        },
+        {
+          id: 'b1',
+          name: 'foto.png',
+          type: 'image',
+          url: '',
+          fileBlob: rawBlob,
+          mimeType: 'image/png',
+          sizeBytes: 3,
+          license: 'Owned',
+          provenance: 'Local',
+          createdAt: 1,
+        },
+      ],
+    };
+
+    const cloned = cloneProjectSnapshot(withMedia);
+    expect(cloned.mediaAssets[0].fileBlob).toBeInstanceOf(File);
+    expect((cloned.mediaAssets[0].fileBlob as File).name).toBe('entrevista.mp4');
+    expect(cloned.mediaAssets[1].fileBlob).toBeInstanceOf(Blob);
+
+    const manager = new UndoRedoManager(10);
+    manager.pushState(withMedia);
+    const modified = { ...withMedia, title: 'Editado' };
+    const stacks = manager.exportHistoryStacks(modified);
+    expect(stacks.past).toHaveLength(1);
+    expect(stacks.past[0].mediaAssets[0].fileBlob).toBeInstanceOf(File);
+
+    const restoredManager = new UndoRedoManager(10);
+    restoredManager.hydrateFromHistory(stacks.past, stacks.future);
+    const undone = restoredManager.undo(modified);
+    expect(undone?.title).toBe(sampleProject.title);
+    expect(undone?.mediaAssets[0].fileBlob).toBeInstanceOf(File);
+  });
 });
+

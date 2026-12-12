@@ -47,3 +47,17 @@ export interface AudioExportOptions {
   masterVolume: number;
   duckingEnabled: boolean;
 }
+
+export interface AudioMeterMetrics {
+  peak: number;
+  peakDb: number;
+  rms: number;
+  rmsDb: number;
+  clipped: boolean;
+}
+
+export interface AudioMixTelemetry {
+  master: AudioMeterMetrics;
+  tracks: Record<string, AudioMeterMetrics>;
+}
+

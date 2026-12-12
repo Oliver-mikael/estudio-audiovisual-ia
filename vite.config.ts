@@ -10,7 +10,7 @@ export default defineConfig({
     },
   },
   server: {
-    host: true,
+    host: '0.0.0.0',
     port: 3000,
     // La app se sirve también desde el hostname de vista previa del entorno.
     allowedHosts: true,

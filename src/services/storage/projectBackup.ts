@@ -8,6 +8,12 @@ import {
   saveMediaAssetBlob,
   getAllProjectsFromStorage
 } from './db';
+import {
+  isNativeCapacitorPlatform,
+  NativeSaveResult,
+  saveEaiBackupNatively,
+  triggerBrowserDownload,
+} from '../native/capacitorStorage';
 
 export const EAI_FORMAT_VERSION = '1.0.0';
 export const MAX_SAFE_PACKAGE_BYTES = 250 * 1024 * 1024; // 250 MB warning threshold for mobile WebView
@@ -152,7 +158,7 @@ export async function createEAIPackage(project: Project): Promise<EAIExportPacka
       }
     }
 
-    const { fileBlob, ...restAsset } = asset;
+    const { fileBlob: _fileBlob, ...restAsset } = asset;
     bundledAssets.push({
       ...restAsset,
       dataBase64: base64Data
@@ -206,13 +212,12 @@ export async function createEAIBatchPackage(): Promise<EAIBatchPackage> {
 }
 
 /**
- * Triggers browser download of an individual EAI package file (.eai)
+ * Triggers download or native Capacitor storage of an individual EAI package file (.eai)
  */
-export async function downloadProjectEAI(project: Project): Promise<void> {
+export async function downloadProjectEAI(project: Project): Promise<NativeSaveResult | void> {
   const pkg = await createEAIPackage(project);
   const jsonString = JSON.stringify(pkg, null, 2);
   const blob = new Blob([jsonString], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
 
   const cleanTitle = project.title
     .toLowerCase()
@@ -220,33 +225,28 @@ export async function downloadProjectEAI(project: Project): Promise<void> {
     .replace(/-+/g, '-');
   const filename = `${cleanTitle || 'proyecto'}-backup.eai`;
 
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  if (isNativeCapacitorPlatform()) {
+    return saveEaiBackupNatively(blob, filename);
+  }
+
+  triggerBrowserDownload(blob, filename);
 }
 
 /**
- * Triggers browser download of a full batch backup file (.eai)
+ * Triggers download or native Capacitor storage of a full batch backup file (.eai)
  */
-export async function downloadBatchEAI(): Promise<void> {
+export async function downloadBatchEAI(): Promise<NativeSaveResult | void> {
   const batchPkg = await createEAIBatchPackage();
   const jsonString = JSON.stringify(batchPkg, null, 2);
   const blob = new Blob([jsonString], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
 
   const filename = `estudio-audiovisual-completo-${new Date().toISOString().split('T')[0]}.eai`;
 
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  if (isNativeCapacitorPlatform()) {
+    return saveEaiBackupNatively(blob, filename);
+  }
+
+  triggerBrowserDownload(blob, filename);
 }
 
 /**
@@ -329,7 +329,7 @@ export async function restoreProjectFromEAI(
       }
     }
 
-    const { dataBase64, ...mediaAssetBase } = assetData;
+    const { dataBase64: _dataBase64, ...mediaAssetBase } = assetData;
     const mediaAsset: MediaAsset = {
       ...mediaAssetBase,
       fileBlob: restoredBlob

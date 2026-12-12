@@ -1,8 +1,13 @@
 // Canvas 2D Render Engine for Estudio Audiovisual Inteligente
 
-import { Scene, Project, TimelineClip } from '../types';
+import { Scene, Project, TimelineClip, SubtitleAnimation, SubtitleEntry } from '../types';
 import { KeyframeEngine } from '../services/animation/keyframeEngine';
 import { TransitionEngine } from '../services/animation/transitionEngine';
+import { normalizeSubtitleAnimation, subtitleAnimationFrame } from './textAnimation';
+import { introHookFrame } from './introHook';
+import { sceneTitleFrame } from './sceneTitle';
+import { colorGradeFor } from './colorGrade';
+import { visualSlotAt } from './visualRhythm';
 
 export interface RenderState {
   currentTime: number; // in seconds
@@ -203,6 +208,10 @@ export class CanvasRenderEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private imageCache: Map<string, HTMLImageElement> = new Map();
+  private videoCache: Map<string, HTMLVideoElement> = new Map();
+  private videoReady: Map<string, Promise<void>> = new Map();
+  private buffers: [HTMLCanvasElement, HTMLCanvasElement];
+  private bufferCtxs: [CanvasRenderingContext2D, CanvasRenderingContext2D];
   private scratchCanvasA: HTMLCanvasElement | null = null;
   private scratchCanvasB: HTMLCanvasElement | null = null;
 
@@ -374,15 +383,15 @@ export class CanvasRenderEngine {
   public renderFrame(project: Project, timeSeconds: number): void {
     const { width, height } = project.settings.resolution;
 
-    // Ajusta el canvas a la resolución de destino
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
       this.canvas.height = height;
     }
 
-    // Check if timeline model is present and has video tracks
     const v1Track = project.timeline?.tracks.find((t) => t.id === 'track-v1');
     const isV1Visible = v1Track ? v1Track.isVisible : true;
+    const t1Track = project.timeline?.tracks.find((t) => t.id === 'track-t1');
+    const isT1Visible = t1Track ? t1Track.isVisible : true;
 
     const scenes = project.script.scenes;
     if (!scenes || scenes.length === 0) {
@@ -390,40 +399,152 @@ export class CanvasRenderEngine {
       return;
     }
 
-    // If V1 track is explicitly hidden, draw blackout
     if (!isV1Visible) {
       this.ctx.fillStyle = '#05070e';
       this.ctx.fillRect(0, 0, width, height);
-      this.drawWatermark(width, height, '(Pista V1 Oculta)', timeSeconds);
+      this.drawWatermark(this.ctx, width, height, '(Pista V1 Oculta)', timeSeconds);
       return;
     }
 
-    // Calculate total project duration & current scene index
-    let accumulatedTime = 0;
-    let currentScene: Scene | null = null;
-    let previousScene: Scene | null = null;
-    let currentSceneIndex = 0;
-    let sceneStartTime = 0;
+    const frame = computeTransitionFrame(project, timeSeconds);
+    if (!frame) {
+      this.drawEmptyState(width, height);
+      return;
+    }
 
-    for (let i = 0; i < scenes.length; i++) {
-      const scene = scenes[i];
-      if (timeSeconds >= accumulatedTime && timeSeconds <= accumulatedTime + scene.durationSeconds) {
-        currentScene = scene;
-        currentSceneIndex = i;
-        previousScene = i > 0 ? scenes[i - 1] : null;
-        sceneStartTime = accumulatedTime;
-        break;
+    const currentScene = frame.current.scene;
+    const sceneLocalTime = frame.localTime;
+    const sceneProgress =
+      frame.current.duration > 0 ? Math.min(1, sceneLocalTime / frame.current.duration) : 1;
+
+    const timeMs = timeSeconds * 1000;
+    const v1ClipIndex =
+      v1Track?.clips.findIndex(
+        (c) => timeMs >= c.startMs && timeMs < c.startMs + c.durationMs
+      ) ?? -1;
+    const v1Clip = v1ClipIndex >= 0 ? v1Track!.clips[v1ClipIndex] : undefined;
+    const prevV1Clip = v1ClipIndex > 0 ? v1Track!.clips[v1ClipIndex - 1] : undefined;
+    const clipOffsetMs = v1Clip
+      ? timeMs - v1Clip.startMs + v1Clip.offsetMs
+      : sceneLocalTime * 1000;
+
+    const clipTransition = v1Clip?.transition;
+    const transDurationMs = clipTransition?.durationMs || 1000;
+    const isClipTransitionActive =
+      Boolean(clipTransition && v1Clip && clipOffsetMs < transDurationMs && prevV1Clip);
+
+    if (isClipTransitionActive && clipTransition && prevV1Clip) {
+      const [canvasFrom, canvasTo] = this.getScratchCanvases(width, height);
+      const ctxFrom = canvasFrom.getContext('2d');
+      const ctxTo = canvasTo.getContext('2d');
+      if (ctxFrom && ctxTo) {
+        const fromScene = frame.previous?.scene ?? currentScene;
+        ctxFrom.clearRect(0, 0, width, height);
+        this.drawBackground(
+          ctxFrom,
+          width,
+          height,
+          fromScene,
+          1,
+          fromScene.durationSeconds,
+          prevV1Clip,
+          prevV1Clip.durationMs
+        );
+        ctxTo.clearRect(0, 0, width, height);
+        this.drawBackground(
+          ctxTo,
+          width,
+          height,
+          currentScene,
+          sceneProgress,
+          sceneLocalTime,
+          v1Clip,
+          clipOffsetMs
+        );
+        this.ctx.clearRect(0, 0, width, height);
+        const rawProgress = Math.max(0, Math.min(1, clipOffsetMs / transDurationMs));
+        TransitionEngine.renderTransition(
+          this.ctx,
+          width,
+          height,
+          canvasFrom,
+          canvasTo,
+          clipTransition.type,
+          rawProgress,
+          clipTransition.easing || 'ease-in-out'
+        );
+      } else {
+        this.drawBackground(
+          this.ctx,
+          width,
+          height,
+          currentScene,
+          sceneProgress,
+          sceneLocalTime,
+          v1Clip,
+          clipOffsetMs
+        );
       }
-      accumulatedTime += scene.durationSeconds;
+    } else if (frame.previous && currentScene.transition !== 'Cut') {
+      this.prepareBuffer(this.buffers[0], width, height);
+      this.prepareBuffer(this.buffers[1], width, height);
+      const outCtx = this.bufferCtxs[0];
+      const inCtx = this.bufferCtxs[1];
+      outCtx.clearRect(0, 0, width, height);
+      inCtx.clearRect(0, 0, width, height);
+
+      const prevProgress =
+        frame.previous.duration > 0
+          ? Math.min(1, frame.previousLocalTime / frame.previous.duration)
+          : 1;
+      this.drawBackground(
+        outCtx,
+        width,
+        height,
+        frame.previous.scene,
+        prevProgress,
+        frame.previousLocalTime,
+        prevV1Clip
+      );
+      this.drawBackground(
+        inCtx,
+        width,
+        height,
+        currentScene,
+        sceneProgress,
+        sceneLocalTime,
+        v1Clip,
+        clipOffsetMs
+      );
+      this.compositeTransition(
+        currentScene.transition,
+        this.buffers[1],
+        this.buffers[0],
+        width,
+        height,
+        frame.progress
+      );
+    } else {
+      this.drawBackground(
+        this.ctx,
+        width,
+        height,
+        currentScene,
+        sceneProgress,
+        sceneLocalTime,
+        v1Clip,
+        clipOffsetMs
+      );
     }
 
-    // If time is past the end, pin to last scene
-    if (!currentScene && scenes.length > 0) {
-      currentSceneIndex = scenes.length - 1;
-      currentScene = scenes[currentSceneIndex];
-      previousScene = currentSceneIndex > 0 ? scenes[currentSceneIndex - 1] : null;
-      sceneStartTime = accumulatedTime - currentScene.durationSeconds;
+    this.drawSceneVisuals(this.ctx, width, height, currentScene, sceneProgress);
+    this.drawIntroHook(this.ctx, width, height, project, currentScene, timeSeconds);
+    this.drawSceneTitle(this.ctx, width, height, project, currentScene, timeSeconds);
+    if (isT1Visible) {
+      this.drawSubtitlesAndText(this.ctx, width, height, currentScene, sceneLocalTime, project);
     }
+    this.drawWatermark(this.ctx, width, height, currentScene.title, timeSeconds);
+  }
 
   private prepareBuffer(buffer: HTMLCanvasElement, width: number, height: number): void {
     if (buffer.width !== width || buffer.height !== height) {
@@ -447,18 +568,14 @@ export class CanvasRenderEngine {
     ctx.fillRect(0, 0, width, height);
 
     if (transition === 'Fade') {
-      // La escena anterior se queda y la nueva aparece con opacidad 0 → 1.
       ctx.drawImage(outgoing, 0, 0, width, height);
       ctx.globalAlpha = fadeOpacity(progress);
       ctx.drawImage(incoming, 0, 0, width, height);
     } else if (transition === 'Slide') {
-      // Empuje horizontal: la anterior sale a la izquierda y la nueva entra desde la derecha.
       const offset = progress * width;
       ctx.drawImage(outgoing, -offset, 0, width, height);
       ctx.drawImage(incoming, width - offset, 0, width, height);
     } else if (transition === 'Zoom') {
-      // La escena anterior se aleja/acerca (1.0 → 1.1) mientras se desvanece;
-      // la nueva entra desde 1.1 hasta su tamaño normal.
       ctx.globalAlpha = 1 - progress;
       this.drawScaled(outgoing, width, height, 1 + 0.1 * progress);
       ctx.globalAlpha = progress;
@@ -466,64 +583,8 @@ export class CanvasRenderEngine {
     } else {
       ctx.drawImage(incoming, 0, 0, width, height);
     }
-
-    // Check if timeline V1 has an active clip at this time
-    const timeMs = timeSeconds * 1000;
-    const v1ClipIndex = v1Track?.clips.findIndex(
-      (c) => timeMs >= c.startMs && timeMs < c.startMs + c.durationMs
-    ) ?? -1;
-    const v1Clip = v1ClipIndex >= 0 ? v1Track!.clips[v1ClipIndex] : undefined;
-    const prevV1Clip = v1ClipIndex > 0 ? v1Track!.clips[v1ClipIndex - 1] : undefined;
-
-    const clipOffsetMs = v1Clip ? timeMs - v1Clip.startMs + v1Clip.offsetMs : sceneLocalTime * 1000;
-
-    // Check if there is an active transition (either on clip or scene)
-    const clipTransition = v1Clip?.transition;
-    const transDurationMs = clipTransition?.durationMs || 1000;
-    const transDurationSec = transDurationMs / 1000;
-    const isTransitionActive = clipTransition && v1Clip && clipOffsetMs < transDurationMs;
-
-    if (isTransitionActive && (previousScene || prevV1Clip)) {
-      // Offscreen multi-buffer rendering for seamless transition blend
-      const [canvasFrom, canvasTo] = this.getScratchCanvases(width, height);
-      const ctxFrom = canvasFrom.getContext('2d');
-      const ctxTo = canvasTo.getContext('2d');
-
-      if (ctxFrom && ctxTo) {
-        // Draw Outgoing (From) Frame onto canvasFrom
-        const origCtx = this.ctx;
-        this.ctx = ctxFrom;
-        this.ctx.clearRect(0, 0, width, height);
-        const fromScene = previousScene || currentScene;
-        this.drawBackground(width, height, fromScene, 1.0, prevV1Clip, prevV1Clip ? prevV1Clip.durationMs : fromScene.durationSeconds * 1000);
-
-        // Draw Incoming (To) Frame onto canvasTo
-        this.ctx = ctxTo;
-        this.ctx.clearRect(0, 0, width, height);
-        this.drawBackground(width, height, currentScene, sceneProgress, v1Clip, clipOffsetMs);
-
-        // Restore primary context and render transition
-        this.ctx = origCtx;
-        this.ctx.clearRect(0, 0, width, height);
-
-        const rawProgress = Math.max(0, Math.min(1, clipOffsetMs / transDurationMs));
-        TransitionEngine.renderTransition(
-          this.ctx,
-          width,
-          height,
-          canvasFrom,
-          canvasTo,
-          clipTransition.type,
-          rawProgress,
-          clipTransition.easing || 'ease-in-out'
-        );
-      } else {
-        this.drawBackground(width, height, currentScene, sceneProgress, v1Clip, clipOffsetMs);
-      }
-    } else {
-      // 1. Draw Background & Image (with keyframe transform if available)
-      this.drawBackground(width, height, currentScene, sceneProgress, v1Clip, clipOffsetMs);
-    }
+    ctx.restore();
+  }
 
   private drawScaled(source: HTMLCanvasElement, width: number, height: number, scale: number): void {
     const ctx = this.ctx;
@@ -533,13 +594,6 @@ export class CanvasRenderEngine {
     ctx.drawImage(source, -width / 2, -height / 2, width, height);
     ctx.restore();
   }
-
-    // 3. Draw Kinetic Typography / Animated Subtitles (only if T1 track is visible)
-    const t1Track = project.timeline?.tracks.find((t) => t.id === 'track-t1');
-    const isT1Visible = t1Track ? t1Track.isVisible : true;
-    if (isT1Visible) {
-      this.drawSubtitlesAndText(width, height, currentScene, sceneLocalTime);
-    }
 
   /** Título animado de la escena 1, con fondo semitransparente (fase 32). */
   private drawSceneTitle(
@@ -593,13 +647,29 @@ export class CanvasRenderEngine {
     this.ctx.fillText('Sin escenas para reproducir', width / 2, height / 2);
   }
 
-  private drawBackground(width: number, height: number, scene: Scene, progress: number, activeClip?: TimelineClip, clipTimeMs?: number): void {
-    const img = scene.imageUrl ? this.imageCache.get(scene.imageUrl) : null;
+  private drawBackground(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    scene: Scene,
+    progress: number,
+    sceneLocalTime: number,
+    activeClip?: TimelineClip,
+    clipTimeMs?: number
+  ): void {
+    const video = scene.videoUrl ? this.videoCache.get(scene.videoUrl) : null;
+    const useVideo = Boolean(video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0);
+    const slot = visualSlotAt(scene, sceneLocalTime);
+    const imageUrl =
+      slot === 'secondary' && scene.secondaryImageUrl ? scene.secondaryImageUrl : scene.imageUrl;
+    const img = imageUrl ? this.imageCache.get(imageUrl) : null;
+    const source: CanvasImageSource | null = useVideo ? video! : img ?? null;
+    const sourceWidth = useVideo ? video!.videoWidth : img?.naturalWidth || img?.width || 0;
+    const sourceHeight = useVideo ? video!.videoHeight : img?.naturalHeight || img?.height || 0;
 
-    if (img) {
-      this.ctx.save();
+    if (source && sourceWidth > 0 && sourceHeight > 0) {
+      ctx.save();
 
-      // Calculate camera motion transform (or interpolated keyframes if clip has animations)
       let scale = 1.0;
       let dx = 0;
       let dy = 0;
@@ -619,7 +689,6 @@ export class CanvasRenderEngine {
         rotation = keyframeTransform.rotation;
         opacity = keyframeTransform.opacity;
       } else {
-        // Fallback procedural camera motion
         if (scene.cameraMotion === 'Zoom In') {
           scale = 1.0 + progress * 0.15;
         } else if (scene.cameraMotion === 'Zoom Out') {
@@ -631,14 +700,14 @@ export class CanvasRenderEngine {
         }
       }
 
-      this.ctx.translate(width / 2 + dx, height / 2 + dy);
+      ctx.filter = colorGradeFor(scene);
+      ctx.translate(width / 2 + dx, height / 2 + dy);
       if (rotation !== 0) {
-        this.ctx.rotate((rotation * Math.PI) / 180);
+        ctx.rotate((rotation * Math.PI) / 180);
       }
-      this.ctx.scale(scale, scale);
-      this.ctx.globalAlpha = opacity;
+      ctx.scale(scale, scale);
+      ctx.globalAlpha = opacity;
 
-      // Fuente escalada para cubrir el lienzo
       const sourceRatio = sourceWidth / sourceHeight;
       const canvasRatio = width / height;
       let drawW = width;
@@ -654,10 +723,11 @@ export class CanvasRenderEngine {
       ctx.restore();
 
       // Velo oscuro para que el texto se lea
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.65)';
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.45)';
       ctx.fillRect(0, 0, width, height);
     } else {
-      // Fondo degradado procedural
+      ctx.save();
+      ctx.filter = colorGradeFor(scene);
       const grad = ctx.createLinearGradient(0, 0, width, height);
       grad.addColorStop(0, '#090d16');
       grad.addColorStop(0.5, '#1e1b4b');
@@ -666,7 +736,6 @@ export class CanvasRenderEngine {
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, width, height);
 
-      // Acento sutil de partículas o rejilla
       ctx.strokeStyle = 'rgba(99, 102, 241, 0.08)';
       ctx.lineWidth = 2;
       const gridSize = 60;
@@ -678,6 +747,7 @@ export class CanvasRenderEngine {
         ctx.lineTo(x, height);
         ctx.stroke();
       }
+      ctx.restore();
     }
   }
 

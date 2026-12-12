@@ -1,5 +1,5 @@
 // Ajustes de exportación: resolución y fps, con el límite automático en móvil.
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Project } from '../types';
 import {
   FPS_OPTIONS,
@@ -13,6 +13,14 @@ import { AlertTriangle, AudioLines, Camera, KeyRound, Mic, Settings, Sliders, Sp
 import { MUSIC_DUCK_LEVEL, musicVolumeFor } from '../engine/audioTrack';
 import { DEFAULT_GEMINI_MODEL } from '../engine/gemini';
 import { DEFAULT_TTS_VOICE, TTS_VOICES } from '../engine/tts';
+import {
+  ApiProviderId,
+  ConnectionTestResult,
+  testElevenLabsConnection,
+  testGeminiConnection,
+  testGoogleTtsConnection,
+  testPexelsConnection,
+} from '../engine/apiConnectionTest';
 
 interface SettingsModuleProps {
   project: Project;
@@ -59,6 +67,64 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({ project, onUpdat
       ...project,
       settings: { ...project.settings, musicVolume: Math.max(0, Math.min(1, value)) },
     });
+  };
+
+  const [testingProvider, setTestingProvider] = useState<Record<ApiProviderId, boolean>>({
+    gemini: false,
+    elevenlabs: false,
+    tts: false,
+    pexels: false,
+  });
+  const [connectionResults, setConnectionResults] = useState<
+    Partial<Record<ApiProviderId, ConnectionTestResult>>
+  >({});
+
+  const runConnectionTest = async (provider: ApiProviderId) => {
+    setTestingProvider((prev) => ({ ...prev, [provider]: true }));
+    try {
+      let result: ConnectionTestResult;
+      if (provider === 'gemini') {
+        result = await testGeminiConnection(
+          project.settings.geminiApiKey ?? '',
+          project.settings.geminiModel || DEFAULT_GEMINI_MODEL
+        );
+      } else if (provider === 'elevenlabs') {
+        result = await testElevenLabsConnection(project.settings.elevenlabsApiKey ?? '');
+      } else if (provider === 'tts') {
+        result = await testGoogleTtsConnection(project.settings.ttsApiKey ?? '');
+      } else {
+        result = await testPexelsConnection(project.settings.pexelsApiKey ?? '');
+      }
+      setConnectionResults((prev) => ({ ...prev, [provider]: result }));
+    } finally {
+      setTestingProvider((prev) => ({ ...prev, [provider]: false }));
+    }
+  };
+
+  const renderConnectionButton = (provider: ApiProviderId) => {
+    const busy = testingProvider[provider];
+    const result = connectionResults[provider];
+    return (
+      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+        <button
+          type="button"
+          data-testid={`test-${provider}-connection`}
+          disabled={busy}
+          onClick={() => void runConnectionTest(provider)}
+          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors disabled:opacity-50"
+        >
+          {busy ? 'Probando...' : 'Probar conexión'}
+        </button>
+        {result && (
+          <span
+            data-testid={`test-${provider}-status`}
+            className={`text-xs font-medium ${result.ok ? 'text-emerald-400' : 'text-rose-400'}`}
+          >
+            {result.ok ? '✅' : '❌'} {result.message}
+          </span>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -233,6 +299,7 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({ project, onUpdat
             </a>
             . Sin clave, el Laboratorio de ideas sigue funcionando con los ángulos manuales.
           </p>
+          {renderConnectionButton('gemini')}
 
           <label htmlFor="gemini-model" className="etiqueta mt-3 block">
             Modelo de Gemini
@@ -280,9 +347,19 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({ project, onUpdat
             className="campo font-mono"
           />
           <p className="text-sm text-slate-500">
-            Si hay clave, «Generar voz» usa ElevenLabs con la voz Rachel (modelo eleven_monolingual_v1);
-            si no, sigue usando Google Cloud TTS. La clave se guarda solo en este proyecto.
+            Se obtiene en{' '}
+            <a
+              href="https://elevenlabs.io/app/settings/api-keys"
+              target="_blank"
+              rel="noreferrer"
+              className="text-indigo-300 underline underline-offset-2"
+            >
+              elevenlabs.io/app/settings/api-keys
+            </a>{' '}
+            (Perfil → API Keys). Si hay clave, «Generar voz» usa ElevenLabs con la voz Rachel (modelo
+            eleven_monolingual_v1); si no, sigue usando Google Cloud TTS. La clave se guarda solo en este proyecto.
           </p>
+          {renderConnectionButton('elevenlabs')}
 
           <label htmlFor="tts-key" className="etiqueta mt-3 flex items-center gap-1.5">
             <Mic className="w-4 h-4 text-indigo-400" />
@@ -317,6 +394,7 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({ project, onUpdat
             y pega aquí una clave de API. Sin clave puedes escuchar la narración con la voz del navegador,
             pero no guardarla para el video.
           </p>
+          {renderConnectionButton('tts')}
 
           <label htmlFor="tts-voice" className="etiqueta mt-3 block">
             Voz por defecto
@@ -375,6 +453,7 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({ project, onUpdat
             . Con clave, al generar un guion se busca una imagen por escena y cada escena tiene su botón
             «Buscar imagen». La foto se descarga en la Biblioteca del proyecto.
           </p>
+          {renderConnectionButton('pexels')}
         </div>
       </div>
     </div>

@@ -9,26 +9,27 @@ import { TimelineEngine } from '../services/timeline/timelineEngine';
 import { aiEngine } from '../services/ai/aiEngine';
 import {
   FolderOpen,
+  FolderPlus,
   Upload,
   Trash2,
-  Image,
+  Image as ImageIcon,
   Music,
   Film,
-  Mic,
-  AudioLines,
   Play,
-  Pause,
   Check,
-  ListMusic,
+  Loader2,
+  Sparkles,
+  AlertTriangle,
+  RefreshCw,
+  X,
+  Search,
+  Clock,
+  SlidersHorizontal,
+  Grid,
+  List,
+  Edit2,
+  Plus,
 } from 'lucide-react';
-import { ConfirmDialog } from '../components/Modal';
-import {
-  MUSIC_CATEGORIES,
-  MUSIC_LIBRARY,
-  MusicCategory,
-  MusicLibraryTrack,
-  isMusicCategory,
-} from '../data/musicLibrary';
 
 interface MediaLibraryProps {
   project: Project;
@@ -148,41 +149,36 @@ export const MediaLibraryModule: React.FC<MediaLibraryProps> = ({
     setEditingAssetId(null);
   };
 
-  const handleInsertIntoTimeline = (asset: MediaAsset) => {
+  const handleInsertIntoTimeline = (asset: MediaAsset, explicitTrackId?: string) => {
     const updated = TimelineEngine.ensureTimeline(project);
-    const targetTrackId = asset.type === 'audio' ? 'track-a1' : 'track-v1';
+    const targetTrackId = explicitTrackId || (asset.type === 'audio' ? 'track-a1' : 'track-v1');
     const targetTrack = updated.timeline!.tracks.find((t) => t.id === targetTrackId);
-
     const startMs = targetTrack?.clips.reduce((max, c) => Math.max(max, c.startMs + c.durationMs), 0) || 0;
-    const durationMs = asset.durationSeconds ? Math.round(asset.durationSeconds * 1000) : 5000;
 
-    const newClip = {
-      id: `clip-${asset.id}-${Date.now()}`,
-      name: asset.name,
-      trackId: targetTrackId,
-      assetId: asset.id,
-      type: asset.type === 'audio' ? ('audio' as const) : asset.type === 'video' ? ('video' as const) : ('image' as const),
-      startMs,
-      durationMs,
-      offsetMs: 0,
-      volume: 1.0,
-      speed: 1.0,
-      opacity: 1.0,
-    };
-
-    const updatedTracks = updated.timeline!.tracks.map((t) =>
-      t.id === targetTrackId ? { ...t, clips: [...t.clips, newClip] } : t
-    );
+    const withClip = TimelineEngine.insertMediaAssetAsClip(updated, asset, targetTrackId, startMs);
 
     onUpdateProject({
-      ...updated,
-      timeline: { ...updated.timeline!, tracks: updatedTracks },
+      ...withClip,
       updatedAt: Date.now(),
     });
 
     if (onNavigateToProduction) {
       onNavigateToProduction();
     }
+  };
+
+  const handleAssignGlobalAudio = (asset: MediaAsset, role: 'music' | 'narration') => {
+    if (asset.type !== 'audio') return;
+    onUpdateProject({
+      ...project,
+      ...(role === 'music' ? { musicAssetId: asset.id } : { narrationAssetId: asset.id }),
+      updatedAt: Date.now(),
+    });
+    setImportNotice(
+      role === 'music'
+        ? `"${asset.name}" asignado como música de fondo (A2).`
+        : `"${asset.name}" asignado como narración principal (A1).`
+    );
   };
 
   const handleRelinkFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -226,85 +222,6 @@ export const MediaLibraryModule: React.FC<MediaLibraryProps> = ({
     sortBy,
     selectedFolderId
   );
-
-  // La narración es el audio asignado explícitamente o, si no hay asignación, el primer audio.
-  const narrationAsset =
-    assets.find((a) => a.id === project.narrationAssetId && a.type === 'audio') ??
-    assets.find((a) => a.type === 'audio' && a.id !== project.musicAssetId);
-
-  const musicAsset = assets.find((a) => a.id === project.musicAssetId && a.type === 'audio') ?? null;
-
-  // La vista previa se detiene al cambiar de sección o desmontar el módulo.
-  useEffect(() => {
-    return () => {
-      previewAudioRef.current?.pause();
-      previewAudioRef.current = null;
-    };
-  }, []);
-
-  const stopPreview = () => {
-    previewAudioRef.current?.pause();
-    previewAudioRef.current = null;
-    setPreviewingTrackId(null);
-  };
-
-  const handlePreviewTrack = (track: MusicLibraryTrack) => {
-    if (previewingTrackId === track.id) {
-      stopPreview();
-      return;
-    }
-    stopPreview();
-    const audio = new Audio(track.url);
-    audio.loop = true;
-    audio.volume = 0.7;
-    previewAudioRef.current = audio;
-    setPreviewingTrackId(track.id);
-    setLibraryMessage(null);
-    void audio.play().catch(() => {
-      // Si la pista ya se detuvo o se asignó, el rechazo es tarde: no se muestra error.
-      if (previewAudioRef.current !== audio) return;
-      setPreviewingTrackId(null);
-      previewAudioRef.current = null;
-      setLibraryMessage('El navegador bloqueó la reproducción. Vuelve a pulsar «Escuchar».');
-    });
-  };
-
-  /** Descarga la pista incluida, la guarda como recurso del proyecto y la asigna como música. */
-  const handleUseLibraryTrack = async (track: MusicLibraryTrack) => {
-    setLibraryBusyId(track.id);
-    setLibraryMessage(null);
-    try {
-      const response = await fetch(track.url);
-      if (!response.ok) throw new Error('No se pudo cargar la pista incluida.');
-      const blob = await response.blob();
-      const asset: MediaAsset = {
-        id: `asset-music-${track.id}`,
-        name: `${track.title}.mp3`,
-        type: 'audio',
-        url: URL.createObjectURL(blob),
-        fileBlob: blob,
-        mimeType: 'audio/mpeg',
-        sizeBytes: blob.size,
-        license: 'CC0 1.0 (dominio público)',
-        provenance: `Biblioteca incluida · ${track.category} · ${track.bpm} BPM`,
-        createdAt: Date.now(),
-      };
-      await saveMediaAssetBlob(asset);
-      const updated = [asset, ...assets.filter((item) => item.id !== asset.id)];
-      setAssets(updated);
-      onUpdateProject({ ...project, mediaAssets: updated, musicAssetId: asset.id });
-      stopPreview();
-      setLibraryMessage(`«${track.title}» se guardó en la Biblioteca y es la música de fondo del proyecto.`);
-    } catch (error) {
-      setLibraryMessage(
-        error instanceof Error ? error.message : 'No se pudo asignar la pista de música.'
-      );
-    } finally {
-      setLibraryBusyId(null);
-    }
-  };
-
-  const visibleTracks = MUSIC_LIBRARY.filter((track) => track.category === musicCategory);
 
   const formatSize = (bytes: number) => {
     const mb = bytes / (1024 * 1024);
@@ -663,7 +580,36 @@ export const MediaLibraryModule: React.FC<MediaLibraryProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1 flex-wrap justify-end">
+                    {asset.type === 'audio' && (
+                      <>
+                        <button
+                          onClick={() => handleAssignGlobalAudio(asset, 'music')}
+                          className={`px-1.5 py-1 rounded text-[10px] font-semibold transition-colors ${
+                            project.musicAssetId === asset.id
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                          }`}
+                          title="Usar como música de fondo (A2)"
+                        >
+                          Música
+                        </button>
+                        <button
+                          onClick={() => handleInsertIntoTimeline(asset, 'track-a2')}
+                          className="px-1.5 py-1 bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded text-[10px] font-semibold transition-colors"
+                          title="Insertar clip en pista A2 (Música)"
+                        >
+                          +A2
+                        </button>
+                        <button
+                          onClick={() => handleInsertIntoTimeline(asset, 'track-a3')}
+                          className="px-1.5 py-1 bg-slate-800 hover:bg-slate-700 text-amber-300 rounded text-[10px] font-semibold transition-colors"
+                          title="Insertar clip en pista A3 (SFX)"
+                        >
+                          +A3
+                        </button>
+                      </>
+                    )}
                     <button
                       onClick={() => handleInsertIntoTimeline(asset)}
                       className="px-2 py-1 bg-indigo-600/80 hover:bg-indigo-600 text-white rounded text-[10px] font-semibold flex items-center gap-1 transition-colors min-h-[32px]"
@@ -913,18 +859,6 @@ export const MediaLibraryModule: React.FC<MediaLibraryProps> = ({
         </div>
       )}
 
-      {assetToDelete && (
-        <ConfirmDialog
-          title="Eliminar recurso"
-          message={`Se eliminará "${assetToDelete.name}" de la biblioteca. Si estaba asignado como narración o imagen de una escena, dejará de estar disponible.`}
-          confirmLabel="Eliminar recurso"
-          onCancel={() => setAssetToDelete(null)}
-          onConfirm={() => {
-            void handleDeleteAsset(assetToDelete.id);
-            setAssetToDelete(null);
-          }}
-        />
-      )}
     </div>
   );
 };

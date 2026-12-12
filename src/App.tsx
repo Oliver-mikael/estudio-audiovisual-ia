@@ -1,9 +1,16 @@
-// Shell de la aplicación: pantalla de inicio + editor con barra lateral.
+// Shell principal de la aplicación: cabecera, barra de estado, pestañas de trabajo y exportación.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Project } from './types';
+import { ExportProfile, Project, StudioExperienceMode } from './types';
 import { DEMO_PROJECT } from './data/demoProject';
-import { saveProjectToStorage, getProjectFromStorage } from './services/storage/db';
-import { VideoExporter } from './engine/exporter';
+import { createEmptyProject } from './data/newProject';
+import { getAllProjectsFromStorage, saveProjectToStorage } from './services/storage/db';
+import { ExportCancelledError, ExportContainer, VideoExporter, buildExportFileName } from './engine/exporter';
+import { normalizeRationalFps } from './engine/edl/timebase';
+import { resolveSceneMediaUrls } from './engine/mediaResolver';
+import { recordAppUse, recordVideoExport } from './services/metrics/usage';
+import { applyTheme, getStoredTheme } from './services/ui/theme';
+import { updateGuidedProductionState } from './services/guided/guidedProduction';
+import { GuidedProductionStudio } from './modules/GuidedProductionStudio';
 import { IdeaLab } from './modules/IdeaLab';
 import { ResearchModule } from './modules/ResearchModule';
 import { ScriptWorkshop } from './modules/ScriptWorkshop';
@@ -11,9 +18,16 @@ import { StoryboardModule } from './modules/StoryboardModule';
 import { MediaLibraryModule } from './modules/MediaLibraryModule';
 import { HomeDashboard } from './modules/HomeDashboard';
 import { ProductionStudio } from './modules/ProductionStudio';
+import { SettingsModule } from './modules/SettingsModule';
 import { GlobalStatusBar } from './components/GlobalStatusBar';
 import { ExportProfilesModal } from './components/ExportProfilesModal';
 import { downloadProjectEAI } from './services/storage/projectBackup';
+import {
+  isNativeCapacitorPlatform,
+  saveExportedVideoNatively,
+  shareExportedFileNatively,
+  triggerBrowserDownload,
+} from './services/native/capacitorStorage';
 import { AIAssistantDrawer } from './components/AIAssistantDrawer';
 import {
   Home,
@@ -29,404 +43,455 @@ import {
   DownloadCloud,
   Sparkles,
   Clapperboard,
+  Settings,
+  AlertCircle,
+  Share2,
+  X,
 } from 'lucide-react';
 
+type WorkspaceTab =
+  | 'home'
+  | 'production'
+  | 'ideas'
+  | 'research'
+  | 'script'
+  | 'storyboard'
+  | 'media'
+  | 'settings';
+
+interface ExportedVideoState {
+  url: string;
+  blob: Blob;
+  mimeType: string;
+  fileName: string;
+  extension: 'webm' | 'mp4';
+  width: number;
+  height: number;
+  fps: number;
+  audioCodec: string;
+  thumbnailUrl?: string;
+  thumbnailBlob?: Blob;
+  thumbnailFileName?: string;
+  nativeSavedPath?: string;
+  nativeSavedUri?: string;
+  warnings?: string[];
+}
+
 export const App: React.FC = () => {
+  const isNativeApp = isNativeCapacitorPlatform();
   const [project, setProject] = useState<Project>(DEMO_PROJECT);
-  const [activeTab, setActiveTab] = useState<
-    'home' | 'ideas' | 'research' | 'script' | 'storyboard' | 'production' | 'media'
-  >('production');
+  const [experienceMode, setExperienceMode] = useState<StudioExperienceMode>('guided');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('production');
   const [isAIDrawerOpen, setIsAIDrawerOpen] = useState(false);
   const [activeAssistantSceneId, setActiveAssistantSceneId] = useState<string | undefined>(undefined);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
-  // Exportación
   const [isExporting, setIsExporting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isSavingExport, setIsSavingExport] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportMessage, setExportMessage] = useState('');
-  const [exportedVideo, setExportedVideo] = useState<ExportedVideo | null>(null);
-  const [exportDialog, setExportDialog] = useState<ExportDialogData | null>(null);
-  const [exportContainer, setExportContainer] = useState<ExportContainer>('webm');
-  const [isPreparingExport, setIsPreparingExport] = useState(false);
-  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
-  const [isExportingAudio, setIsExportingAudio] = useState(false);
-  const [audioNotice, setAudioNotice] = useState<string | null>(null);
-
-  // Compartir como enlace (fase 43) e importación de un enlace recibido.
-  const [isSharing, setIsSharing] = useState(false);
-  const [shareDialog, setShareDialog] = useState<ShareDialogData | null>(null);
-  const [shareCopied, setShareCopied] = useState(false);
-  const [sharedProject, setSharedProject] = useState<Project | null>(null);
-  const [sharedError, setSharedError] = useState<string | null>(null);
-
-  // Tema claro/oscuro persistido en localStorage (fase 38).
-  const [theme, setTheme] = useState<Theme>(() => readStoredTheme());
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportedVideo, setExportedVideo] = useState<ExportedVideoState | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    applyTheme(theme);
-    saveStoredTheme(theme);
-  }, [theme]);
-
-  // El tutorial abre la sección que contiene el elemento de cada paso y cierra
-  // el cajón móvil para que el tooltip no quede tapado (fase 45).
-  useEffect(() => {
-    if (!isTourOpen) return;
-    const step = TOUR_STEPS[tourStep];
-    if (!step) return;
-    if (step.section) setActiveSection(step.section as SectionId);
-    setIsSidebarOpen(false);
-  }, [isTourOpen, tourStep]);
-
-  const refreshProjects = useCallback(async () => {
-    try {
-      const stored = await getAllProjectsFromStorage();
-      setProjects(stored.sort((a, b) => b.updatedAt - a.updatedAt));
-    } catch (error) {
-      console.error('No se pudo leer la lista de proyectos:', error);
-    } finally {
-      setProjectsLoaded(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshProjects();
-  }, [refreshProjects]);
-
-  // Fechas de primer y último uso (fase 47). No bloquea la carga inicial.
-  useEffect(() => {
+    applyTheme(getStoredTheme());
     void recordAppUse().catch(() => undefined);
-  }, []);
-
-  // Cada proyecto abierto carga sus instantáneas de IndexedDB.
-  const openProjectId = project?.id ?? null;
-  useEffect(() => {
-    if (!openProjectId) {
-      versionsRef.current = [];
-      setVersions([]);
-      return;
-    }
 
     let cancelled = false;
-    setVersionsLoading(true);
-    getProjectVersions(openProjectId)
-      .then((stored) => {
-        if (cancelled) return;
-        versionsRef.current = stored;
-        setVersions(stored);
-      })
-      .catch((error) => {
-        console.error('No se pudieron leer las versiones del proyecto:', error);
-      })
-      .finally(() => {
-        if (!cancelled) setVersionsLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [openProjectId]);
-
-  // Enlace compartido en el hash: se decodifica al abrir y se ofrece importar.
-  useEffect(() => {
-    const payload = readSharePayload(window.location.hash);
-    if (!payload) return;
-    let cancelled = false;
-    decodeProjectFromShare(payload)
-      .then((decoded) => {
-        if (!cancelled) setSharedProject(decoded);
-      })
-      .catch((error: unknown) => {
+    getAllProjectsFromStorage()
+      .then(async (stored) => {
+        if (cancelled || stored.length === 0) return;
+        const latest = [...stored].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+        const resolved = await resolveSceneMediaUrls(latest);
         if (!cancelled) {
-          setSharedError(
-            error instanceof Error ? error.message : 'No se pudo leer el proyecto compartido.'
-          );
+          setProject(resolved);
+          setExperienceMode(resolved.guidedProduction?.lastMode ?? 'guided');
         }
-      });
+      })
+      .catch(() => undefined);
+
     return () => {
       cancelled = true;
     };
   }, []);
 
-  /** Cierra el aviso del enlace y borra el hash para que no se repita al recargar. */
-  const clearSharedLink = useCallback(() => {
-    setSharedProject(null);
-    setSharedError(null);
-    if (window.location.hash) {
-      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
-    }
-  }, []);
-
-  const saveTimerRef = useRef<number | null>(null);
-  const pendingProjectRef = useRef<Project | null>(null);
-
-  // Versiones guardadas al exportar (fase 44), máximo 5 por proyecto.
-  const [versions, setVersions] = useState<ProjectVersion[]>([]);
-  const [versionsLoading, setVersionsLoading] = useState(false);
-  const versionsRef = useRef<ProjectVersion[]>([]);
-
-  // Historial de deshacer/rehacer (hasta 50 pasos).
-  const historyRef = useRef<HistoryState<Project> | null>(null);
-  const lastHistoryKeyRef = useRef<{ key: string; at: number } | null>(null);
-  const historyTimerRef = useRef<number | null>(null);
-  const projectIdRef = useRef<string | null>(null);
-  projectIdRef.current = project?.id ?? null;
-  const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 });
-
-  const syncHistoryCounts = useCallback(() => {
-    const history = historyRef.current;
-    setHistoryCounts({
-      undo: history ? history.past.length : 0,
-      redo: history ? history.future.length : 0,
-    });
-  }, []);
-
-  const handleUpdateProject = (updated: Project) => {
+  const handleUpdateProject = useCallback((updated: Project) => {
     setProject(updated);
     setIsSaving(true);
-    saveProjectToStorage(updated).finally(() => {
-      setTimeout(() => setIsSaving(false), 800);
-    });
-  };
-
-    try {
-      setIsExporting(true);
-      setExportedVideo(null);
-      setExportProgress(0);
-      setExportMessage('Preparando exportación...');
-
-      const result = await VideoExporter.exportProjectVideo(
-        project,
-        (progress, message) => {
-          setExportProgress(progress);
-          setExportMessage(message);
-        },
-        { container: exportContainer }
-      );
-
-      setExportedVideo({
-        url: URL.createObjectURL(result.blob),
-        extension: result.extension,
-        audioCodec: result.audioCodec,
-        narrationAssetName: result.narrationAssetName,
-        sceneNarrationCount: result.sceneNarrationCount,
-        musicAssetName: result.musicAssetName,
-        sfxAssetNames: result.sfxAssetNames,
-        usedWebCodecs: result.usedWebCodecs,
+    setStorageError(null);
+    saveProjectToStorage(updated)
+      .catch((error) => {
+        console.error('No se pudo guardar el proyecto en IndexedDB:', error);
+        const msg =
+          error instanceof Error && error.name === 'QuotaExceededError'
+            ? 'Almacenamiento local lleno: libera espacio en el dispositivo o borra proyectos antiguos.'
+            : 'No se pudo guardar el último cambio en almacenamiento local.';
+        setStorageError(msg);
+      })
+      .finally(() => {
+        window.setTimeout(() => setIsSaving(false), 600);
       });
+  }, []);
 
-      // Cada exportación deja una instantánea en «Versiones» (fase 44).
-      await recordProjectVersion(project);
-      // Y suma el video y su duración real a «Mi actividad» (fase 47).
-      void recordVideoExport(result.durationSeconds).catch(() => undefined);
-    } catch (error) {
-      console.error('Error durante la exportación:', error);
-      const message = error instanceof Error ? error.message : 'Error desconocido.';
-      setSaveError(`No se pudo exportar el video: ${message}`);
-    } finally {
-      setIsExporting(false);
-    }
-  }, [exportContainer, project, recordProjectVersion]);
+  const handleSwitchExperienceMode = useCallback(
+    (nextMode: StudioExperienceMode, targetTab?: WorkspaceTab) => {
+      setExperienceMode(nextMode);
+      if (targetTab) {
+        setActiveTab(targetTab);
+      } else if (nextMode === 'editor') {
+        setActiveTab('production');
+      }
+      handleUpdateProject(updateGuidedProductionState(project, { lastMode: nextMode }));
+    },
+    [handleUpdateProject, project]
+  );
 
-  /**
-   * Mezcla narración + música (+ efectos) con OfflineAudioContext y descarga el
-   * resultado como WAV de 48 kHz, sin generar video (fase 36).
-   */
-  const handleExportAudio = useCallback(async () => {
-    if (!project) return;
-    setIsExportingAudio(true);
-    setAudioNotice(null);
-    try {
-      const result = await exportProjectAudio(project);
-      const url = URL.createObjectURL(result.blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = result.fileName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      setAudioNotice(
-        `Audio exportado: ${result.fileName} · ${result.durationSeconds.toFixed(2)} s · ${result.sampleRate} Hz · ${result.channelCount} canales.`
-      );
-    } catch (error) {
-      setSaveError(
-        `No se pudo exportar el audio: ${error instanceof Error ? error.message : 'error desconocido.'}`
-      );
-    } finally {
-      setIsExportingAudio(false);
-    }
-  }, [project]);
+  const handleCancelExport = useCallback(() => {
+    exportAbortRef.current?.abort();
+  }, []);
 
-  /** Descarga los subtítulos de todo el proyecto como .srt con tiempos absolutos. */
-  const handleDownloadSrt = useCallback(() => {
-    if (!project) return;
-    const srt = buildSrt(project);
-    if (!srt) {
-      setSaveError('El proyecto no tiene subtítulos que exportar. Añádelos en el taller de guion.');
+  const handleSaveExportedVideo = useCallback(async () => {
+    if (!exportedVideo) return;
+    if (!isNativeApp) {
+      triggerBrowserDownload(exportedVideo.blob, exportedVideo.fileName);
       return;
     }
 
-    const blob = new Blob([srt], { type: 'application/x-subrip;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = buildSrtFileName(project);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, [project]);
-
-  if (!project) {
-    const showOnboarding =
-      !onboardingDismissed &&
-      shouldShowOnboarding({
-        projectsLoaded,
-        projectCount: projects.length,
-        alreadySeen: hasSeenOnboarding(),
-      });
-
-    const closeOnboarding = () => {
-      setOnboardingDismissed(true);
-      markOnboardingSeen();
-    };
-
-    return (
-      <>
-        <HomeScreen
-          projects={projects}
-          onCreateProject={(title, templateId) => {
-            void handleCreateProject(title, templateId);
-          }}
-          onOpenProject={(id) => {
-            void handleOpenProject(id);
-          }}
-          onRenameProject={(id, title) => {
-            void handleRenameProject(id, title);
-          }}
-          onDeleteProject={(id) => {
-            void handleDeleteProject(id);
-          }}
-        />
-        {showOnboarding && (
-          <Onboarding
-            onClose={closeOnboarding}
-            onCreateProject={() => {
-              closeOnboarding();
-              document.getElementById('new-project-title')?.focus();
-            }}
-          />
-        )}
-
-        {/* Enlace compartido recibido (fase 43) */}
-        {sharedProject && (
-          <Modal
-            title="Proyecto compartido"
-            onClose={clearSharedLink}
-            footer={
-              <>
-                <button onClick={clearSharedLink} className="btn-secondary">
-                  Descartar
-                </button>
-                <button
-                  onClick={() => {
-                    void handleImportSharedProject();
-                  }}
-                  className="btn-primary"
-                  data-testid="import-shared-project"
-                >
-                  Importar proyecto
-                </button>
-              </>
+    try {
+      setIsSavingExport(true);
+      setExportError(null);
+      const saved = await saveExportedVideoNatively(exportedVideo.blob, exportedVideo.fileName);
+      setExportedVideo((prev) =>
+        prev
+          ? {
+              ...prev,
+              nativeSavedPath: saved.locationLabel,
+              nativeSavedUri: saved.uri,
             }
-          >
-            <p className="text-sm text-slate-300">
-              Alguien ha compartido contigo un proyecto por enlace. Se importará como un proyecto nuevo en este
-              navegador, con su guion y su configuración.
+          : prev
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'No se pudo guardar el video en el almacenamiento del dispositivo.';
+      setExportError(msg);
+    } finally {
+      setIsSavingExport(false);
+    }
+  }, [exportedVideo, isNativeApp]);
+
+  const handleSaveExportedThumbnail = useCallback(async () => {
+    if (!exportedVideo?.thumbnailBlob || !exportedVideo.thumbnailFileName) return;
+    if (!isNativeApp) {
+      triggerBrowserDownload(exportedVideo.thumbnailBlob, exportedVideo.thumbnailFileName);
+      return;
+    }
+    try {
+      setIsSavingExport(true);
+      setExportError(null);
+      const saved = await saveExportedVideoNatively(
+        exportedVideo.thumbnailBlob,
+        exportedVideo.thumbnailFileName
+      );
+      setExportedVideo((prev) =>
+        prev
+          ? {
+              ...prev,
+              nativeSavedPath: prev.nativeSavedPath
+                ? `${prev.nativeSavedPath} · Portada en ${saved.locationLabel}`
+                : saved.locationLabel,
+            }
+          : prev
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo guardar la portada.';
+      setExportError(msg);
+    } finally {
+      setIsSavingExport(false);
+    }
+  }, [exportedVideo, isNativeApp]);
+
+  const handleShareExportedVideo = useCallback(async () => {
+    if (!exportedVideo) return;
+    if (isNativeApp) {
+      try {
+        setExportError(null);
+        await shareExportedFileNatively({
+          blob: exportedVideo.blob,
+          fileName: exportedVideo.fileName,
+          mimeType: exportedVideo.mimeType,
+          existingUri: exportedVideo.nativeSavedUri,
+          dialogTitle: 'Compartir video exportado',
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'No se pudo abrir la hoja de compartir en este dispositivo.';
+        setExportError(msg);
+      }
+      return;
+    }
+
+    if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
+      return;
+    }
+    try {
+      const file = new File([exportedVideo.blob], exportedVideo.fileName, {
+        type: exportedVideo.mimeType,
+      });
+      if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: exportedVideo.fileName,
+        });
+      }
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setExportError('No se pudo abrir la hoja de compartir en este dispositivo.');
+      }
+    }
+  }, [exportedVideo, isNativeApp]);
+
+  const handleExportVideo = useCallback(
+    async (profile?: ExportProfile) => {
+      const container: ExportContainer = profile?.format ?? 'webm';
+      const keepProjectRationalFps = Boolean(
+        project.settings.fpsRational || project.guidedProduction?.lastAppliedEdl?.fpsRational
+      );
+      const nextFps =
+        profile && !keepProjectRationalFps ? profile.fps : project.settings.fps;
+      const nextRational =
+        profile && !keepProjectRationalFps
+          ? normalizeRationalFps(profile.fps)
+          : project.settings.fpsRational;
+      const targetProject: Project = profile
+        ? {
+            ...project,
+            settings: {
+              ...project.settings,
+              fps: nextFps,
+              ...(nextRational ? { fpsRational: nextRational } : {}),
+              aspectRatio: profile.aspectRatio,
+              resolution: profile.resolution,
+            },
+          }
+        : project;
+
+      const controller = new AbortController();
+      exportAbortRef.current = controller;
+
+      try {
+        setIsExporting(true);
+        setExportError(null);
+        setExportedVideo((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          if (prev?.thumbnailUrl) URL.revokeObjectURL(prev.thumbnailUrl);
+          return null;
+        });
+        setExportProgress(0);
+        setExportMessage('Preparando exportación...');
+
+        const result = await VideoExporter.exportProjectVideo(
+          targetProject,
+          (progress, message) => {
+            setExportProgress(progress);
+            setExportMessage(message);
+          },
+          { container, signal: controller.signal }
+        );
+
+        const url = URL.createObjectURL(result.blob);
+        const thumbnailUrl = result.thumbnailBlob
+          ? URL.createObjectURL(result.thumbnailBlob)
+          : undefined;
+
+        setExportedVideo({
+          url,
+          blob: result.blob,
+          mimeType: result.mimeType,
+          fileName: buildExportFileName(targetProject, result.extension),
+          extension: result.extension,
+          width: result.width,
+          height: result.height,
+          fps: result.fps,
+          audioCodec: result.audioCodec,
+          thumbnailUrl,
+          thumbnailBlob: result.thumbnailBlob,
+          thumbnailFileName: result.thumbnailFileName,
+          warnings: result.warnings,
+        });
+        void recordVideoExport(result.durationSeconds).catch(() => undefined);
+      } catch (error) {
+        if (error instanceof ExportCancelledError) {
+          setExportError('Exportación cancelada. El proyecto y sus recursos permanecen intactos.');
+        } else {
+          console.error('Error durante la exportación:', error);
+          const message = error instanceof Error ? error.message : 'Error desconocido.';
+          setExportError(`No se pudo exportar el video: ${message}`);
+        }
+      } finally {
+        exportAbortRef.current = null;
+        setIsExporting(false);
+      }
+    },
+    [project]
+  );
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
+      {/* Global Studio Header */}
+      <header className="bg-slate-900 border-b border-slate-800 px-4 md:px-6 py-3 sticky top-0 z-50 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2 bg-indigo-600 rounded-xl shadow-lg shadow-indigo-600/20 shrink-0">
+            <Cpu className="w-5 h-5 text-white" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-sm md:text-base font-bold text-slate-100 truncate">
+              Estudio Audiovisual Inteligente
+            </h1>
+            <p className="text-[11px] text-slate-400 truncate">
+              Producción documental modular en el navegador
             </p>
-            <dl className="space-y-2 text-sm" data-testid="shared-project-summary">
-              <div className="flex justify-between gap-4">
-                <dt className="text-slate-400">Título</dt>
-                <dd className="text-slate-100 font-medium text-right">{sharedProject.title}</dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-slate-400">Escenas</dt>
-                <dd className="text-slate-100 text-right">{summarizeSharedProject(sharedProject).sceneCount}</dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-slate-400">Duración</dt>
-                <dd className="text-slate-100 text-right">
-                  {summarizeSharedProject(sharedProject).durationSeconds} s
-                </dd>
-              </div>
-            </dl>
-            <p className="text-xs text-slate-500">
-              Los enlaces incluyen solo texto y configuración: nunca imágenes, audio ni video.
-            </p>
-          </Modal>
-        )}
+          </div>
+        </div>
 
         {/* Global Action Banner */}
-        <div className="flex items-center gap-2.5">
-          <button
-            onClick={() => downloadProjectEAI(project)}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs rounded-lg shadow-sm transition-all"
-            title="Descargar copia de seguridad física del proyecto completo (.eai)"
-          >
-            <DownloadCloud className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="hidden sm:inline">Copia .eai</span>
-          </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="hidden md:flex items-center bg-slate-950 border border-slate-800 rounded-lg p-1 text-xs">
+            <button
+              type="button"
+              data-testid="mode-switch-guided"
+              onClick={() => handleSwitchExperienceMode('guided')}
+              className={`px-3 py-1 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 ${
+                experienceMode === 'guided'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Producción guiada
+            </button>
+            <button
+              type="button"
+              data-testid="mode-switch-editor"
+              onClick={() => handleSwitchExperienceMode('editor', activeTab)}
+              className={`px-3 py-1 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 ${
+                experienceMode === 'editor'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Modo Editor
+            </button>
+          </div>
 
-          <button
-            onClick={() => setIsAIDrawerOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-medium text-xs rounded-lg shadow-md shadow-purple-600/20 transition-all"
-            title="Abrir Asistente Central de Inteligencia Artificial (Fase 6C)"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Asistente IA</span>
-          </button>
+          {experienceMode === 'editor' && (
+            <>
+              <button
+                onClick={() => {
+                  void downloadProjectEAI(project).catch((err) => {
+                    const msg =
+                      err instanceof Error
+                        ? err.message
+                        : 'No se pudo exportar la copia de seguridad (.eai).';
+                    setStorageError(msg);
+                  });
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs rounded-lg shadow-sm transition-all whitespace-nowrap shrink-0"
+                title="Descargar copia de seguridad física del proyecto completo (.eai)"
+              >
+                <DownloadCloud className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="hidden lg:inline">Copia .eai</span>
+              </button>
 
-          <a
-            href="/app-debug.apk"
-            download="app-debug.apk"
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700/80 hover:bg-emerald-600 text-white font-medium text-xs rounded-lg border border-emerald-500/40 shadow-md transition-all"
-            title="Descargar paquete instalador Android APK (4.1 MB)"
-          >
-            <Smartphone className="w-3.5 h-3.5 text-emerald-300" />
-            <span className="hidden sm:inline">APK (4.1 MB)</span>
-          </a>
+              <button
+                onClick={() => setIsAIDrawerOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs rounded-lg transition-all whitespace-nowrap shrink-0"
+                title="Abrir Asistente Central de Inteligencia Artificial"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="hidden lg:inline">Asistente IA</span>
+              </button>
+            </>
+          )}
+
+          {!isNativeApp && (
+            <a
+              href="/app-debug.apk"
+              download="app-debug.apk"
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700/80 hover:bg-emerald-600 text-white font-medium text-xs rounded-lg border border-emerald-500/40 shadow-md transition-all whitespace-nowrap shrink-0"
+              title="Descargar paquete instalador Android APK"
+            >
+              <Smartphone className="w-3.5 h-3.5 text-emerald-300" />
+              <span className="hidden lg:inline">APK</span>
+            </a>
+          )}
 
           <button
             onClick={() => setIsExportModalOpen(true)}
             disabled={isExporting}
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-white font-semibold text-xs rounded-lg shadow-lg shadow-indigo-600/20 transition-all ${
+            data-testid="export-video"
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs rounded-lg transition-all whitespace-nowrap shrink-0 ${
               isExporting ? 'opacity-50 cursor-not-allowed' : ''
             }`}
           >
-            {isExporting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            {isExporting ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
             <span>{isExporting ? 'Renderizando...' : 'Exportar Video'}</span>
           </button>
         </div>
       </header>
 
-      {/* Global Real-time Production Status Bar */}
-      <GlobalStatusBar project={project} isSaving={isSaving} />
+      {/* Selector móvil entre Producción guiada y Modo Editor */}
+      <div className="md:hidden bg-slate-900 border-b border-slate-800 px-4 py-2 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => handleSwitchExperienceMode('guided')}
+          className={`flex-1 min-h-[44px] rounded-lg text-xs font-medium border transition-colors ${
+            experienceMode === 'guided'
+              ? 'bg-indigo-600 text-white border-indigo-500'
+              : 'bg-slate-950 text-slate-300 border-slate-800'
+          }`}
+        >
+          Producción guiada
+        </button>
+        <button
+          type="button"
+          onClick={() => handleSwitchExperienceMode('editor', activeTab)}
+          className={`flex-1 min-h-[44px] rounded-lg text-xs font-medium border transition-colors ${
+            experienceMode === 'editor'
+              ? 'bg-indigo-600 text-white border-indigo-500'
+              : 'bg-slate-950 text-slate-300 border-slate-800'
+          }`}
+        >
+          Modo Editor
+        </button>
+      </div>
 
-      {/* Workspace Navigation Bar (10 Specialised Workspaces) */}
-      <div className="bg-slate-900/90 border-b border-slate-800 px-6 py-2 sticky top-[57px] z-40 backdrop-blur">
-        <nav className="flex items-center gap-1.5 overflow-x-auto max-w-[1700px] mx-auto w-full">
-          <button
-            onClick={() => setActiveTab('home')}
-            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              activeTab === 'home'
-                ? 'bg-indigo-600 text-white shadow'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
-            }`}
-          >
-            <Home className="w-4 h-4" />
-            <span>Inicio</span>
-          </button>
+      {/* Barra de estado y navegación avanzada solo en Modo Editor */}
+      {experienceMode === 'editor' && (
+        <>
+          <GlobalStatusBar project={project} isSaving={isSaving} />
+          <div className="bg-slate-900/90 border-b border-slate-800 px-4 md:px-6 py-2">
+            <nav className="flex items-center gap-1.5 overflow-x-auto max-w-[1700px] mx-auto w-full">
+              <button
+                onClick={() => setActiveTab('home')}
+                className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'home'
+                    ? 'bg-indigo-600 text-white shadow'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                }`}
+              >
+                <Home className="w-4 h-4" />
+                <span>Inicio</span>
+              </button>
 
           <button
             onClick={() => setActiveTab('production')}
@@ -437,7 +502,7 @@ export const App: React.FC = () => {
             }`}
           >
             <Clapperboard className="w-4 h-4" />
-            <span>Producción & Montaje</span>
+            <span>Producción &amp; Montaje</span>
           </button>
 
           <button
@@ -466,6 +531,7 @@ export const App: React.FC = () => {
 
           <button
             onClick={() => setActiveTab('script')}
+            data-testid="section-guion"
             className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
               activeTab === 'script'
                 ? 'bg-indigo-600 text-white shadow'
@@ -490,6 +556,7 @@ export const App: React.FC = () => {
 
           <button
             onClick={() => setActiveTab('media')}
+            data-testid="section-biblioteca"
             className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
               activeTab === 'media'
                 ? 'bg-indigo-600 text-white shadow'
@@ -499,19 +566,63 @@ export const App: React.FC = () => {
             <FolderOpen className="w-4 h-4" />
             <span>Biblioteca</span>
           </button>
-        </nav>
-      </div>
+
+              <button
+                onClick={() => setActiveTab('settings')}
+                className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'settings'
+                    ? 'bg-indigo-600 text-white shadow'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                }`}
+              >
+                <Settings className="w-4 h-4" />
+                <span>Ajustes</span>
+              </button>
+            </nav>
+          </div>
+        </>
+      )}
 
       {/* Main Workspace Layout */}
-      <div className="flex-1 p-5 md:p-6 max-w-[1700px] mx-auto w-full">
-        {/* Render Progress or Success Notice if Exporting */}
-        {(isExporting || exportedVideoUrl) && (
+      <main className="flex-1 p-5 md:p-6 max-w-[1700px] mx-auto w-full">
+        {storageError && (
+          <div
+            data-testid="storage-error-banner"
+            className="flex items-center justify-between gap-3 bg-amber-950/60 border border-amber-700/80 p-3 rounded-xl mb-4 text-xs text-amber-200"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>{storageError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStorageError(null)}
+              className="text-amber-300 hover:text-white underline shrink-0"
+            >
+              Cerrar
+            </button>
+          </div>
+        )}
+
+        {/* Render Progress / Error / Success Notice */}
+        {(isExporting || exportedVideo || exportError) && (
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 mb-5 space-y-3 shadow-lg">
             {isExporting && (
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs text-slate-300 font-mono">
-                  <span>{exportMessage}</span>
-                  <span>{exportProgress}%</span>
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-300 font-mono">
+                  <span className="truncate">{exportMessage}</span>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span>{exportProgress}%</span>
+                    <button
+                      type="button"
+                      data-testid="cancel-export-btn"
+                      onClick={handleCancelExport}
+                      className="min-h-[36px] px-2.5 py-1 bg-slate-800 hover:bg-rose-900/70 text-slate-200 hover:text-rose-200 border border-slate-700 rounded-lg text-[11px] flex items-center gap-1 transition-colors"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>Cancelar</span>
+                    </button>
+                  </div>
                 </div>
                 <div className="w-full bg-slate-950 h-2 rounded-full overflow-hidden border border-slate-800">
                   <div
@@ -522,209 +633,221 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {exportedVideoUrl && !isExporting && (
-              <div className="flex items-center justify-between bg-emerald-950/60 border border-emerald-800/80 p-3 rounded-lg">
-                <div className="space-y-0.5">
-                  <span className="text-xs font-semibold text-emerald-300 block">
-                    ¡Video Renderizado con Éxito!
-                  </span>
-                  <span className="text-[11px] text-emerald-400/80 font-mono">
-                    Formato WebM 720p 30 FPS listo para descarga
-                  </span>
+            {exportError && !isExporting && (
+              <div className="flex items-center justify-between gap-3 bg-rose-950/60 border border-rose-800/80 p-3 rounded-lg text-xs text-rose-200">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{exportError}</span>
+                </div>
+                <button
+                  onClick={() => setExportError(null)}
+                  className="text-rose-300 hover:text-white underline shrink-0"
+                >
+                  Cerrar
+                </button>
+              </div>
+            )}
+
+            {exportedVideo && !isExporting && (
+              <div className="space-y-3 bg-emerald-950/60 border border-emerald-800/80 p-3.5 rounded-lg">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-semibold text-emerald-300 block">
+                      ¡Video Renderizado con Éxito!
+                    </span>
+                    <span className="text-[11px] text-emerald-400/80 font-mono">
+                      {exportedVideo.extension.toUpperCase()} · {exportedVideo.width}×{exportedVideo.height} ·{' '}
+                      {exportedVideo.fps} FPS · Audio: {exportedVideo.audioCodec}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(isNativeApp ||
+                      (typeof navigator !== 'undefined' && typeof navigator.share === 'function')) && (
+                      <button
+                        type="button"
+                        data-testid="share-exported-video"
+                        onClick={() => void handleShareExportedVideo()}
+                        className="min-h-[44px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs rounded-lg transition-colors shadow flex items-center gap-1.5"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>{isNativeApp ? 'Compartir' : 'Compartir / Guardar'}</span>
+                      </button>
+                    )}
+                    {exportedVideo.thumbnailUrl && exportedVideo.thumbnailFileName && (
+                      isNativeApp ? (
+                        <button
+                          type="button"
+                          disabled={isSavingExport}
+                          data-testid="download-thumbnail"
+                          onClick={() => void handleSaveExportedThumbnail()}
+                          className="min-h-[44px] px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs rounded-lg transition-colors shadow flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5 text-indigo-400" />
+                          <span>{exportedVideo.thumbnailFileName}</span>
+                        </button>
+                      ) : (
+                        <a
+                          href={exportedVideo.thumbnailUrl}
+                          download={exportedVideo.thumbnailFileName}
+                          data-testid="download-thumbnail"
+                          className="min-h-[44px] px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs rounded-lg transition-colors shadow flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5 text-indigo-400" />
+                          <span>{exportedVideo.thumbnailFileName}</span>
+                        </a>
+                      )
+                    )}
+                    {isNativeApp ? (
+                      <button
+                        type="button"
+                        disabled={isSavingExport}
+                        data-testid="download-exported-video"
+                        onClick={() => void handleSaveExportedVideo()}
+                        className="min-h-[44px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs rounded-lg transition-colors shadow flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          {isSavingExport
+                            ? 'Guardando...'
+                            : `Guardar en dispositivo (${exportedVideo.extension.toUpperCase()})`}
+                        </span>
+                      </button>
+                    ) : (
+                      <a
+                        href={exportedVideo.url}
+                        download={exportedVideo.fileName}
+                        data-testid="download-exported-video"
+                        className="min-h-[44px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs rounded-lg transition-colors shadow flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Descargar {exportedVideo.fileName}</span>
+                      </a>
+                    )}
+                  </div>
                 </div>
 
-                <a
-                  href={exportedVideoUrl}
-                  download={`${project.title.toLowerCase().replace(/\s+/g, '-')}-720p.webm`}
-                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs rounded-lg transition-colors shadow flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Descargar Archivo</span>
-                </a>
+                {exportedVideo.nativeSavedPath && (
+                  <p
+                    data-testid="native-saved-path"
+                    className="text-[11px] text-emerald-300 font-mono"
+                  >
+                    Guardado en: {exportedVideo.nativeSavedPath}
+                  </p>
+                )}
+
+                {/* Reproducción integrada del archivo final (garantiza verificación directa incluso en WebView Android) */}
+                <video
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={exportedVideo.url}
+                  poster={exportedVideo.thumbnailUrl}
+                  data-testid="exported-video-player"
+                  className="w-full max-h-72 rounded-lg bg-slate-950 border border-emerald-900/60"
+                />
+
+                {exportedVideo.warnings && exportedVideo.warnings.length > 0 && (
+                  <div className="text-[11px] text-amber-300 space-y-0.5">
+                    {exportedVideo.warnings.map((w, idx) => (
+                      <p key={idx}>• {w}</p>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
         )}
 
-        {/* Tab Views */}
-        <div>
-          {activeTab === 'home' && (
-            <HomeDashboard
-              currentProject={project}
-              onSelectProject={handleUpdateProject}
-              onNewProject={() => {
-                const newProj: Project = {
-                  ...DEMO_PROJECT,
-                  id: `proj-${Date.now()}`,
-                  title: 'Nuevo Proyecto Audiovisual',
-                  description: 'Inicia tu investigación y desglose narrativo.',
-                  createdAt: Date.now(),
-                  updatedAt: Date.now(),
-                };
-                handleUpdateProject(newProj);
-                setActiveTab('production');
-              }}
-              onOpenProjectEditor={() => setActiveTab('production')}
-            />
-          )}
-
-          {activeTab === 'production' && (
-            <ProductionStudio
-              project={project}
-              onUpdateProject={handleUpdateProject}
-              onRequestExportModal={() => setIsExportModalOpen(true)}
-            />
-          )}
-
-          {activeTab === 'ideas' && (
-            <IdeaLab
-              project={project}
-              onUpdateProject={handleUpdateProject}
-              onNavigateToScript={() => setActiveTab('production')}
-            />
-          )}
-
-          {activeTab === 'research' && (
-            <ResearchModule project={project} onUpdateProject={handleUpdateProject} />
-          )}
-
-          {activeTab === 'script' && (
-            <ScriptWorkshop
-              project={project}
-              onUpdateProject={handleUpdateProject}
-              onRequestAIAssist={(sceneId) => {
-                setActiveAssistantSceneId(sceneId);
-                setIsAIDrawerOpen(true);
-              }}
-            />
-          )}
-
-          {activeTab === 'storyboard' && (
-            <StoryboardModule project={project} onUpdateProject={handleUpdateProject} />
-          )}
-
-          {activeTab === 'media' && (
-            <MediaLibraryModule project={project} onUpdateProject={handleUpdateProject} />
-          )}
-        </div>
-      )}
-
-      <div className="flex-1 flex min-h-0">
-        {/* Barra lateral de navegación: fija en escritorio, cajón en móvil. */}
-        {isSidebarOpen && (
-          <div
-            className="md:hidden fixed inset-0 z-30 bg-slate-950/70"
-            onClick={() => setIsSidebarOpen(false)}
-            aria-hidden="true"
+        {/* Workspace Views: Guided Production vs Full Editor */}
+        {experienceMode === 'guided' ? (
+          <GuidedProductionStudio
+            project={project}
+            onUpdateProject={handleUpdateProject}
+            onSelectProject={(selected) => {
+              setProject(selected);
+              setExperienceMode(selected.guidedProduction?.lastMode ?? 'guided');
+            }}
+            onEnterEditor={(targetTab) =>
+              handleSwitchExperienceMode('editor', targetTab ?? 'production')
+            }
+            onRequestExportModal={() => setIsExportModalOpen(true)}
           />
-        )}
-        <aside
-          id="app-sidebar"
-          data-testid="sidebar"
-          data-open={isSidebarOpen ? 'true' : 'false'}
-          className={`${
-            isSidebarOpen ? 'flex' : 'hidden'
-          } md:flex flex-col w-64 md:w-56 shrink-0 bg-slate-900 md:bg-slate-900/60 border-r border-slate-800 p-4 space-y-1 overflow-y-auto fixed md:static inset-y-0 left-0 z-40 md:z-auto h-full md:h-auto`}
-        >
-          <p className="etiqueta px-2 pb-2">Secciones</p>
-          {SECTIONS.map((section) => {
-            const Icon = section.icon;
-            const isActive = activeSection === section.id;
-            return (
-              <button
-                key={section.id}
-                onClick={() => {
-                  setActiveSection(section.id);
-                  setIsSidebarOpen(false);
+        ) : (
+          <div>
+            {activeTab === 'home' && (
+              <HomeDashboard
+                currentProject={project}
+                onSelectProject={(selected) => {
+                  void resolveSceneMediaUrls(selected).then((resolved) => {
+                    setProject(resolved);
+                  });
                 }}
-                data-testid={`section-${section.id}`}
-                aria-current={isActive ? 'page' : undefined}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                  isActive
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{section.label}</span>
-              </button>
-            );
-          })}
+                onNewProject={() => {
+                  const newProj = updateGuidedProductionState(
+                    createEmptyProject('Nuevo Proyecto Audiovisual'),
+                    { lastMode: 'guided', currentStep: 'brief' }
+                  );
+                  handleUpdateProject(newProj);
+                  setExperienceMode('guided');
+                }}
+                onOpenProjectEditor={() => setActiveTab('production')}
+              />
+            )}
 
-          <div className="panel-secundario pt-4 mt-4 border-t border-slate-800 space-y-1 text-sm text-slate-400">
-            <p className="px-2">
-              {project.script.scenes.length} escena(s) · {projectDurationSeconds(project)} s
-            </p>
-            <p className="px-2">
-              Narración: {narrationAsset ? narrationAsset.name : 'sin asignar'}
-            </p>
-            <p className="px-2">
-              Música: {musicAsset ? musicAsset.name : 'sin asignar'}
-            </p>
+            {activeTab === 'production' && (
+              <ProductionStudio
+                project={project}
+                onUpdateProject={handleUpdateProject}
+                onRequestExportModal={() => setIsExportModalOpen(true)}
+              />
+            )}
+
+            {activeTab === 'ideas' && (
+              <IdeaLab
+                project={project}
+                onUpdateProject={handleUpdateProject}
+                onNavigateToScript={() => setActiveTab('script')}
+              />
+            )}
+
+            {activeTab === 'research' && (
+              <ResearchModule project={project} onUpdateProject={handleUpdateProject} />
+            )}
+
+            {activeTab === 'script' && (
+              <ScriptWorkshop
+                project={project}
+                onUpdateProject={handleUpdateProject}
+                onRequestAIAssist={(sceneId) => {
+                  setActiveAssistantSceneId(sceneId);
+                  setIsAIDrawerOpen(true);
+                }}
+              />
+            )}
+
+            {activeTab === 'storyboard' && <StoryboardModule project={project} />}
+
+            {activeTab === 'media' && (
+              <MediaLibraryModule project={project} onUpdateProject={handleUpdateProject} />
+            )}
+
+            {activeTab === 'settings' && (
+              <SettingsModule project={project} onUpdateProject={handleUpdateProject} />
+            )}
           </div>
-        </aside>
+        )}
+      </main>
 
-        {/* Panel derecho: solo la sección activa */}
-        <main className="flex-1 min-w-0 overflow-y-auto p-4">
-          {activeSection === 'guion' && (
-            <ScriptWorkshop project={project} onUpdateProject={handleUpdateProject} />
-          )}
-          {activeSection === 'storyboard' && <StoryboardModule project={project} />}
-          {activeSection === 'biblioteca' && (
-            <MediaLibraryModule project={project} onUpdateProject={handleUpdateProject} />
-          )}
-          {activeSection === 'ideas' && (
-            <IdeaLab
-              project={project}
-              onUpdateProject={handleUpdateProject}
-              onGoToScript={() => setActiveSection('guion')}
-              onOpenSettings={() => setActiveSection('ajustes')}
-            />
-          )}
-          {activeSection === 'versiones' && (
-            <VersionsPanel
-              versions={versions}
-              isLoading={versionsLoading}
-              onRestore={handleRestoreVersion}
-            />
-          )}
-          {activeSection === 'actividad' && <ActivityPanel />}
-          {activeSection === 'investigacion' && (
-            <ResearchModule project={project} onUpdateProject={handleUpdateProject} />
-          )}
-          {activeSection === 'ajustes' && (
-            <SettingsModule project={project} onUpdateProject={handleUpdateProject} />
-          )}
-          {activeSection === 'monitor' && (
-            <div className="max-w-4xl space-y-4">
-              <h2 className="titulo-seccion">Monitor de previsualización</h2>
-              <VideoPlayer project={project} />
-              <div className="card panel-secundario space-y-1 text-sm text-slate-400">
-                <p>
-                  Resolución: {project.settings.resolution.width} × {project.settings.resolution.height} px a{' '}
-                  {project.settings.fps} fps.
-                </p>
-                <p>La vista previa dibuja cuadro a cuadro el mismo motor que usa la exportación.</p>
-                <p>
-                  El Monitor reproduce la misma mezcla de audio que la exportación (narración, música con
-                  ducking y efectos por escena). El botón de silencio corta el sonido de verdad y la
-                  reproducción se detiene al pausar y se recoloca al mover la barra de tiempo.
-                </p>
-              </div>
-            </div>
-          )}
-        </main>
-      </div>
-
-      {/* Export Profiles Modal (Phase 7B) */}
+      {/* Export Profiles Modal */}
       <ExportProfilesModal
         isOpen={isExportModalOpen}
         onClose={() => setIsExportModalOpen(false)}
         project={project}
         isExporting={isExporting}
-        onStartExport={async (_profile) => {
+        onStartExport={async (profile) => {
           setIsExportModalOpen(false);
-          await handleExportVideo();
+          await handleExportVideo(profile);
         }}
       />
 
@@ -735,9 +858,10 @@ export const App: React.FC = () => {
         project={project}
         currentSceneId={activeAssistantSceneId}
         onApplyResult={(task, data) => {
-          if (task === 'EXPAND_SCENE_NARRATION' && data?.expandedNarration && activeAssistantSceneId) {
+          const expandedText = data?.expandedNarration;
+          if (task === 'EXPAND_SCENE_NARRATION' && expandedText && activeAssistantSceneId) {
             const updatedScenes = project.script.scenes.map((s) =>
-              s.id === activeAssistantSceneId ? { ...s, narrationText: data.expandedNarration } : s
+              s.id === activeAssistantSceneId ? { ...s, narrationText: expandedText } : s
             );
             handleUpdateProject({
               ...project,

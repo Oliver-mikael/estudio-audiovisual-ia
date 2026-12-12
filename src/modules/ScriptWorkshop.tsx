@@ -1,7 +1,29 @@
 // Redesigned ScriptWorkshop with AI Assistant and Non-destructive Versions
-import React, { useState } from 'react';
-import { Project, Scene } from '../types';
+import React, { useEffect, useState } from 'react';
+import { MediaAsset, Project, Scene, SubtitleAnimation, SubtitleEntry } from '../types';
 import { aiEngine } from '../services/ai/aiEngine';
+import { getMediaAssetBlob, saveMediaAssetBlob } from '../services/storage/db';
+import { subtitleSlotDefaults, subtitleText } from '../engine/renderEngine';
+import { SUBTITLE_ANIMATIONS, normalizeSubtitleAnimation } from '../engine/textAnimation';
+import {
+  COLOR_GRADE_MIN,
+  COLOR_GRADE_MAX,
+  isNeutralColorGrade,
+  normalizeColorGrade,
+} from '../engine/colorGrade';
+import { createPexelsImageAsset } from '../engine/pexels';
+import {
+  DEFAULT_TTS_VOICE,
+  ELEVENLABS_VOICE_ID,
+  ELEVENLABS_VOICE_NAME,
+  TTS_VOICES,
+  buildSpeechFileName,
+  speakTextPreview,
+  stopSpeechPreview,
+  synthesizeSpeech,
+  voiceById,
+} from '../engine/tts';
+import { ConfirmDialog } from '../components/Modal';
 import {
   FileText,
   Clock,
@@ -12,11 +34,23 @@ import {
   MessageSquare,
   History,
   Loader2,
+  GripVertical,
+  Mic,
+  Volume2,
+  CheckCircle2,
+  Captions,
+  PlusCircle,
+  Palette,
+  ImagePlus,
+  Search as SearchIcon,
+  Scissors,
+  Film,
+  AudioLines,
 } from 'lucide-react';
 
 interface ScriptWorkshopProps {
   project: Project;
-  onUpdateProject: (updated: Project) => void;
+  onUpdateProject: (updated: Project, options?: { coalesceKey?: string }) => void;
   onRequestAIAssist?: (sceneId: string) => void;
 }
 
@@ -39,9 +73,41 @@ export const ScriptWorkshop: React.FC<ScriptWorkshopProps> = ({
   const [aiSuggestions, setAiSuggestions] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
 
-  const activeScene = scenes.find((s) => s.id === selectedSceneId) || scenes[0];
+  const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [sceneToDelete, setSceneToDelete] = useState<Scene | null>(null);
 
+  const [assigningImage, setAssigningImage] = useState(false);
+  const [assigningSecondaryImage, setAssigningSecondaryImage] = useState(false);
+  const [assigningVideo, setAssigningVideo] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [imageSearchBusy, setImageSearchBusy] = useState(false);
+  const [imageSearchMessage, setImageSearchMessage] = useState<string | null>(null);
+  const [pendingImageSearch, setPendingImageSearch] = useState(false);
+
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [ttsMessage, setTtsMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [pendingVoiceOverwrite, setPendingVoiceOverwrite] = useState(false);
+
+  useEffect(() => {
+    setScenes(project.script.scenes || []);
+    setSelectedSceneId((prev) =>
+      project.script.scenes.some((s) => s.id === prev) ? prev : project.script.scenes[0]?.id || ''
+    );
+  }, [project.id, project.script.scenes]);
+
+  const activeScene = scenes.find((s) => s.id === selectedSceneId) || scenes[0];
   const totalDuration = scenes.reduce((acc, s) => acc + s.durationSeconds, 0);
+
+  const imageAssets = (project.mediaAssets ?? []).filter((a) => a.type === 'image');
+  const videoAssets = (project.mediaAssets ?? []).filter((a) => a.type === 'video');
+  const audioAssets = (project.mediaAssets ?? []).filter((a) => a.type === 'audio');
+  const subtitleDefaults = activeScene ? subtitleSlotDefaults(activeScene) : [];
+  const colorGrade = activeScene ? normalizeColorGrade(activeScene.colorGrade) : null;
+  const activeImageAssetId = activeScene?.imageAssetId ?? '';
+  const activeSecondaryImageAssetId = activeScene?.secondaryImageAssetId ?? '';
+  const activeVideoAssetId = activeScene?.videoAssetId ?? '';
 
   const saveToHistory = (label: string) => {
     const version: ScriptVersion = {
@@ -52,7 +118,10 @@ export const ScriptWorkshop: React.FC<ScriptWorkshopProps> = ({
     setHistory([version, ...history.slice(0, 4)]);
   };
 
-  const handleUpdateActiveScene = (partial: Partial<Scene>) => {
+  const handleUpdateActiveScene = (
+    partial: Partial<Scene>,
+    options?: { coalesceKey?: string }
+  ) => {
     const updatedScenes = scenes.map((s) => (s.id === selectedSceneId ? { ...s, ...partial } : s));
     setScenes(updatedScenes);
     onUpdateProject(
@@ -583,43 +652,21 @@ export const ScriptWorkshop: React.FC<ScriptWorkshopProps> = ({
                     <p className="text-xs text-slate-500 line-clamp-2">{sc.narrationText}</p>
                   </div>
 
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSceneToDelete(sc);
-                    }}
-                    className="text-slate-600 hover:text-red-400 transition-colors p-1"
-                    title="Eliminar escena"
-                  >
-                    <div className="space-y-1 overflow-hidden">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] font-mono text-indigo-400 font-semibold">
-                          #0{index + 1}
-                        </span>
-                        <span className="text-[10px] font-mono text-slate-500">
-                          {sc.durationSeconds}s • {cadence} w/s
-                        </span>
-                      </div>
-                      <h4 className="text-xs font-medium truncate">{sc.title}</h4>
-                      <p className="text-[11px] text-slate-500 line-clamp-1">{sc.narrationText}</p>
-                    </div>
-
-                    {scenes.length > 1 && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteScene(sc.id);
-                        }}
-                        className="text-slate-600 hover:text-red-400 transition-colors p-1"
-                        title="Eliminar escena"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                  {scenes.length > 1 && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSceneToDelete(sc);
+                      }}
+                      className="text-slate-600 hover:text-red-400 transition-colors p-1"
+                      title="Eliminar escena"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           {/* Non-destructive History Versions */}

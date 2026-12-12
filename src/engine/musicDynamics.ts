@@ -27,17 +27,22 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
+export interface MusicAdaptiveOptions extends Partial<DuckOptions> {
+  duckingEnabled?: boolean;
+}
+
 /** Curva de ganancia adaptativa de la música, muestra a muestra (0 a 1). */
 export function musicAdaptiveGain(
   voice: Float32Array | null,
   frames: number,
   durationSeconds: number,
-  options: Partial<DuckOptions> = {}
+  options: MusicAdaptiveOptions = {}
 ): Float32Array {
   const total = Math.max(1, Math.round(frames));
   const sampleRate = options.sampleRate ?? AUDIO_SAMPLE_RATE;
   const duration = Math.max(0.001, durationSeconds);
-  const duck = duckGainEnvelope(voice, total, options);
+  const duckingEnabled = options.duckingEnabled !== false;
+  const duck = duckingEnabled ? duckGainEnvelope(voice, total, options) : null;
   const gains = new Float32Array(total);
 
   const outroStart = duration - MUSIC_OUTRO_SECONDS;
@@ -53,9 +58,9 @@ export function musicAdaptiveGain(
           (1 - MUSIC_INTRO_START_LEVEL) * clamp01(time / MUSIC_INTRO_SECONDS)
         : 1;
 
-    // 2. Narración: ducking; en el cierre se desvanece hasta el 100 %.
-    let duckLevel = duck[index];
-    if (time >= outroStart) {
+    // 2. Narración: ducking configurable; en el cierre se desvanece hasta el 100 %.
+    let duckLevel = duck ? duck[index] : 1;
+    if (duck && time >= outroStart) {
       const blend = clamp01((time - outroStart) / MUSIC_OUTRO_RAMP_SECONDS);
       duckLevel = duckLevel * (1 - blend) + blend;
     }

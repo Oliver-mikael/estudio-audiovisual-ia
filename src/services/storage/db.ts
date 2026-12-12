@@ -46,9 +46,23 @@ export async function saveProjectToStorage(project: Project): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_PROJECTS, 'readwrite');
     const store = tx.objectStore(STORE_PROJECTS);
+    let settled = false;
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error('Error guardando proyecto en IndexedDB.'));
+    };
+    tx.oncomplete = succeed;
+    tx.onabort = () => fail(tx.error ?? new Error('Transacción abortada en IndexedDB.'));
+    tx.onerror = () => fail(tx.error ?? new Error('Error de transacción en IndexedDB.'));
     const request = store.put({ ...project, updatedAt: Date.now() });
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
+    request.onsuccess = succeed;
+    request.onerror = () => fail(request.error);
   });
 }
 
@@ -227,9 +241,23 @@ export async function saveMediaAssetBlob(asset: MediaAsset): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_ASSETS, 'readwrite');
     const store = tx.objectStore(STORE_ASSETS);
+    let settled = false;
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error('Error guardando recurso multimedia en IndexedDB.'));
+    };
+    tx.oncomplete = succeed;
+    tx.onabort = () => fail(tx.error ?? new Error('Transacción de recurso abortada en IndexedDB.'));
+    tx.onerror = () => fail(tx.error ?? new Error('Error de transacción al guardar recurso en IndexedDB.'));
     const request = store.put(asset);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
+    request.onsuccess = succeed;
+    request.onerror = () => fail(request.error);
   });
 }
 

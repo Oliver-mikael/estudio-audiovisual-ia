@@ -4,6 +4,7 @@
 // memoria del WebView al codificar cuadros grandes.
 
 import { Project } from '../types';
+import { normalizeRationalFps } from './edl/timebase';
 
 export interface ResolutionPreset {
   label: '480p' | '720p' | '1080p';
@@ -29,27 +30,44 @@ export function isMobileLike(): boolean {
   return /Macintosh/i.test(userAgent) && (navigator.maxTouchPoints ?? 0) > 1;
 }
 
-/** Ajustes realmente aplicables en este dispositivo (recorta en móvil). */
+/** Ajustes realmente aplicables en este dispositivo (recorta en móvil conservando orientación). */
 export function effectiveSettings(project: Project): Project['settings'] {
   const settings = project.settings;
   if (!isMobileLike()) return settings;
 
+  const rawFps = settings.fps || 30;
+  const cappedFps = Math.min(rawFps, MOBILE_LIMIT.fps);
+  const fpsReduced = cappedFps < rawFps;
+  const nextRational = fpsReduced
+    ? normalizeRationalFps(cappedFps)
+    : settings.fpsRational
+    ? normalizeRationalFps(settings.fpsRational)
+    : undefined;
+
+  const isPortrait = settings.resolution.height > settings.resolution.width;
+  const maxWidth = isPortrait ? MOBILE_LIMIT.height : MOBILE_LIMIT.width;
+  const maxHeight = isPortrait ? MOBILE_LIMIT.width : MOBILE_LIMIT.height;
+
   return {
     ...settings,
-    fps: Math.min(settings.fps || 30, MOBILE_LIMIT.fps),
+    fps: cappedFps,
+    ...(nextRational ? { fpsRational: nextRational } : {}),
     resolution: {
-      width: Math.min(settings.resolution.width, MOBILE_LIMIT.width),
-      height: Math.min(settings.resolution.height, MOBILE_LIMIT.height),
+      width: Math.min(settings.resolution.width, maxWidth),
+      height: Math.min(settings.resolution.height, maxHeight),
     },
   };
 }
 
 export function isLimitedForMobile(settings: Project['settings']): boolean {
+  if (!isMobileLike()) return false;
+  const isPortrait = settings.resolution.height > settings.resolution.width;
+  const maxWidth = isPortrait ? MOBILE_LIMIT.height : MOBILE_LIMIT.width;
+  const maxHeight = isPortrait ? MOBILE_LIMIT.width : MOBILE_LIMIT.height;
   return (
-    isMobileLike() &&
-    (settings.resolution.width > MOBILE_LIMIT.width ||
-      settings.resolution.height > MOBILE_LIMIT.height ||
-      (settings.fps || 30) > MOBILE_LIMIT.fps)
+    settings.resolution.width > maxWidth ||
+    settings.resolution.height > maxHeight ||
+    (settings.fps || 30) > MOBILE_LIMIT.fps
   );
 }
 

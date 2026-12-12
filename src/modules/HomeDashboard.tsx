@@ -88,15 +88,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const handleExportCurrent = async () => {
     try {
       setIsProcessing(true);
-      await downloadProjectEAI(currentProject);
+      const nativeResult = await downloadProjectEAI(currentProject);
       setFeedbackMessage({
         type: 'success',
-        text: `Copia de seguridad (.eai) con firma SHA-256 generada para "${currentProject.title}".`
+        text: nativeResult?.locationLabel
+          ? `Copia de seguridad (.eai) guardada en ${nativeResult.locationLabel}.`
+          : `Copia de seguridad (.eai) con firma SHA-256 generada para "${currentProject.title}".`
       });
     } catch (err) {
       setFeedbackMessage({
         type: 'error',
-        text: 'Error generando la copia de seguridad. Revisa la consola.'
+        text: 'Error generando la copia de seguridad. Revisa los permisos de almacenamiento.'
       });
       console.error(err);
     } finally {
@@ -107,10 +109,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const handleExportAll = async () => {
     try {
       setIsProcessing(true);
-      await downloadBatchEAI();
+      const nativeResult = await downloadBatchEAI();
       setFeedbackMessage({
         type: 'success',
-        text: `Copia completa de todos los proyectos locales exportada exitosamente (.eai).`
+        text: nativeResult?.locationLabel
+          ? `Copia completa (.eai) guardada en ${nativeResult.locationLabel}.`
+          : `Copia completa de todos los proyectos locales exportada exitosamente (.eai).`
       });
     } catch (err) {
       setFeedbackMessage({

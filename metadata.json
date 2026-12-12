@@ -1,0 +1,5 @@
+{
+  "name": "Estudio Audiovisual Inteligente",
+  "description": "Editor de video documental en el navegador con guion, storyboard, biblioteca multimedia, línea de tiempo multipista y exportación WebM/MP4.",
+  "requestFramePermissions": []
+}

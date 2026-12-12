@@ -5,6 +5,7 @@ import {
   AISecureCredentials,
   AIRequestOptions,
   AIExecutionResult,
+  AIParsedPayload,
   AIContextPayload,
 } from './types';
 import { Project, NarrativeAngle, Scene } from '../../types';
@@ -97,7 +98,7 @@ export class CentralAIEngine {
     };
   }
 
-  public async executeTask<T = any>(options: AIRequestOptions): Promise<AIExecutionResult<T>> {
+  public async executeTask<T = AIParsedPayload>(options: AIRequestOptions): Promise<AIExecutionResult<T>> {
     const startTime = performance.now();
     const providerConfig = this.getActiveProviderConfig();
 
@@ -119,15 +120,16 @@ export class CentralAIEngine {
       }
 
       return result;
-    } catch (err: any) {
+    } catch (err: unknown) {
       const latencyMs = Math.round(performance.now() - startTime);
+      const errMsg = err instanceof Error ? err.message : undefined;
       return {
         success: false,
         providerId: this.activeProviderId,
         modelName: providerConfig.modelName,
         rawText: '',
         latencyMs,
-        error: err?.message || 'Error desconocido durante la ejecución de IA',
+        error: errMsg || 'Error desconocido durante la ejecución de IA',
       };
     }
   }
@@ -235,7 +237,7 @@ export class CentralAIEngine {
         const scene = context.currentScene;
         const text = (scene?.narrationText || '').toLowerCase();
         let motion: Scene['cameraMotion'] = 'Zoom In';
-        let transition: Scene['transition'] = 'Fade';
+        const transition: Scene['transition'] = 'Fade';
         let visualIntent = 'Composición cinematográfica cinemática destacando puntos clave.';
 
         if (text.includes('origen') || text.includes('historia') || text.includes('inicio')) {

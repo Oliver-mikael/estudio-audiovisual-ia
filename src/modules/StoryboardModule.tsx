@@ -16,15 +16,6 @@ interface StoryboardModuleProps {
   onUpdateProject?: (updated: Project) => void;
 }
 
-const CAMERA_LABELS: Record<Scene['cameraMotion'], string> = {
-  Static: 'Estático',
-  'Zoom In': 'Acercar',
-  'Zoom Out': 'Alejar',
-  'Pan Left': 'Panorámica izquierda',
-  'Pan Right': 'Panorámica derecha',
-  'Kinetic Text': 'Texto cinético',
-};
-
 const TRANSITION_LABELS: Record<Scene['transition'], string> = {
   Cut: 'Corte',
   Fade: 'Fundido',

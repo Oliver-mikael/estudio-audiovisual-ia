@@ -1,38 +1,82 @@
 // Reproductor de la vista previa sobre la línea de tiempo del canvas
 //
-// Además de dibujar los cuadros, reproduce en el Monitor la misma mezcla de
-// audio que genera la exportación (`prepareProjectAudio`): narración, música en
-// bucle con ducking y efectos por escena. El audio se detiene al pausar y se
-// recoloca al hacer scrub, y el botón de silencio controla un GainNode real.
+// Conectado directamente al motor unificado (`audioEngine` + `audioTrack`):
+// reproduce los 4 buses sincronizados (A1 narración, A2 música con ducking,
+// A3 efectos y audio original de vídeos), obedece los faders/Mute/Solo/Master
+// en tiempo real y mantiene el cabezal sincronizado con ProductionStudio.
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { Project } from '../types';
+import { EDLDocument } from '../types/edl';
 import { CanvasRenderEngine } from '../engine/renderEngine';
-import { PreparedAudio, prepareProjectAudio } from '../engine/audioTrack';
+import { EdlCanvasRenderer } from '../engine/edl/edlCanvasRenderer';
+import {
+  ResolvedEdlMediaEntry,
+  buildEdlAudioPreviewProject,
+  edlDurationSeconds,
+  resolveEdlMediaAssets,
+} from '../engine/edl/edlPreview';
+import { shouldUseEdlRenderPipeline } from '../engine/edl/edlExportBridge';
+import { projectToEdl } from '../engine/edl/projectAdapter';
+import { formatRationalFpsLabel } from '../services/guided/guidedProduction';
+import { PreparedAudioStems, resolveAudioMixerState } from '../engine/audioTrack';
+import { AudioEngine, audioEngine } from '../services/audio/AudioEngine';
+import { audioMixer } from '../services/audio/AudioMixer';
+import { resolveSceneMediaUrls } from '../engine/mediaResolver';
 import { PLAY_PAUSE_EVENT } from '../engine/shortcuts';
 import { Play, Pause, RotateCcw, Volume2, VolumeX } from 'lucide-react';
 
-interface VideoPlayerProps {
+export interface VideoPlayerProps {
   project: Project;
+  /** Propuesta EDL opcional: cuando se indica, el reproductor lee directamente el EDL sin modificar `project`. */
+  edlProposal?: EDLDocument;
+  /** Petición de salto temporal desde ProductionStudio o visor EDL (en ms). */
+  externalSeekMs?: number;
+  /** Contador incremental que indica un seek explícito desde el editor. */
+  externalSeekSeq?: number;
+  /** Contador incremental para alternar play/pausa desde el editor. */
+  externalTogglePlaySeq?: number;
+  /** Notifica el avance real del cabezal en ms hacia ProductionStudio. */
+  onPlayheadChange?: (timeMs: number) => void;
+  /** Notifica cambios de reproducción/pausa hacia ProductionStudio. */
+  onPlayingChange?: (playing: boolean) => void;
 }
 
 type PreviewAudioState = 'empty' | 'loading' | 'ready' | 'error';
 
-function describePreparedAudio(prepared: PreparedAudio | null): string {
-  if (!prepared) return 'Sin audio asignado';
+function describePreparedStems(stems: PreparedAudioStems | null): string {
+  if (!stems || !stems.hasAnyAudio) return 'Sin audio asignado';
   const parts: string[] = [];
-  if (prepared.narrationAsset) parts.push('narración');
-  if (prepared.sceneNarrationAssets.length > 0) {
-    parts.push(`${prepared.sceneNarrationAssets.length} voz(es) por escena`);
+  if (stems.narrationAsset) parts.push('narración');
+  if (stems.sceneNarrationAssets.length > 0) {
+    parts.push(`${stems.sceneNarrationAssets.length} voz(es) por escena`);
   }
-  if (prepared.musicAsset) parts.push('música con ducking');
-  if (prepared.sfxAssets.length > 0) parts.push(`${prepared.sfxAssets.length} efecto(s)`);
+  const a1Clips = (stems.buses['track-a1'] ?? []).some((ch) => ch.some((v) => v !== 0));
+  if (!stems.narrationAsset && stems.sceneNarrationAssets.length === 0 && a1Clips) {
+    parts.push('pista A1');
+  }
+  if (stems.musicAsset || (stems.buses['track-a2'] ?? []).some((ch) => ch.some((v) => v !== 0))) {
+    parts.push(stems.mixerState.duckingEnabled ? 'música con ducking' : 'música');
+  }
+  if (stems.sfxAssets.length > 0) parts.push(`${stems.sfxAssets.length} efecto(s)`);
+  if (stems.videoAudioAssets.length > 0) {
+    parts.push(`audio original (${stems.videoAudioAssets.length} vídeo/s)`);
+  }
   return parts.length > 0 ? parts.join(' + ') : 'Sin audio asignado';
 }
 
-export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
+export const VideoPlayer: React.FC<VideoPlayerProps> = ({
+  project,
+  edlProposal,
+  externalSeekMs,
+  externalSeekSeq,
+  externalTogglePlaySeq,
+  onPlayheadChange,
+  onPlayingChange,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<CanvasRenderEngine | null>(null);
+  const edlEngineRef = useRef<EdlCanvasRenderer | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const lastTimeRef = useRef<number | null>(null);
 
@@ -40,15 +84,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
 
-  // Audio de la vista previa: mismo buffer que la exportación.
-  const preparedRef = useRef<PreparedAudio | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const gainRef = useRef<GainNode | null>(null);
-  const sourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const [resolvedEdlMedia, setResolvedEdlMedia] = useState<Record<string, ResolvedEdlMediaEntry>>({});
+  const [missingEdlMedia, setMissingEdlMedia] = useState<ResolvedEdlMediaEntry[]>([]);
+  const [edlAudioProject, setEdlAudioProject] = useState<Project | null>(null);
+  const [resolvedProjectMedia, setResolvedProjectMedia] = useState<Project | null>(null);
+
+  const preparedStemsRef = useRef<PreparedAudioStems | null>(null);
   const currentTimeRef = useRef(0);
   const isPlayingRef = useRef(false);
-  const mutedRef = useRef(false);
   const totalDurationRef = useRef(0);
+  const lastHandledSeekSeqRef = useRef<number | undefined>(externalSeekSeq);
+  const lastHandledToggleSeqRef = useRef<number | undefined>(externalTogglePlaySeq);
+  const syncedProjectIdRef = useRef<string | null>(null);
 
   const [audioState, setAudioState] = useState<PreviewAudioState>('loading');
   const [audioLabel, setAudioLabel] = useState('Preparando mezcla...');
@@ -56,122 +103,159 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [audioOffset, setAudioOffset] = useState(0);
 
-  // Duración total del proyecto
-  const totalDuration = project.script.scenes.reduce(
-    (sum, sc) => sum + sc.durationSeconds,
-    0
-  ) || 1;
+  const usesProjectEdl = useMemo(
+    () => !edlProposal && shouldUseEdlRenderPipeline(project),
+    [edlProposal, project]
+  );
+  const derivedProjectEdl = useMemo(
+    () => (usesProjectEdl ? projectToEdl(project) : undefined),
+    [project, usesProjectEdl]
+  );
+  const activeEdl = edlProposal ?? derivedProjectEdl;
+  const edlRenderMode = edlProposal ? 'preview' : 'export';
+
+  // Resolver blobs reales desde IndexedDB / proyecto cuando hay EDL activo (Preview EDL o Project EDL)
+  useEffect(() => {
+    if (!activeEdl) {
+      setResolvedEdlMedia({});
+      setMissingEdlMedia([]);
+      setEdlAudioProject(null);
+      return;
+    }
+
+    let cancelled = false;
+    void resolveEdlMediaAssets(activeEdl, project.mediaAssets).then((res) => {
+      if (cancelled) return;
+      setResolvedEdlMedia(res.resolvedMedia);
+      setMissingEdlMedia(res.missingRefs);
+      setEdlAudioProject(buildEdlAudioPreviewProject(activeEdl, res.hydratedAssets));
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEdl, project.mediaAssets]);
+
+  // Resolver URLs temporales en memoria para proyectos clásicos sin EDL
+  useEffect(() => {
+    if (activeEdl) {
+      setResolvedProjectMedia(null);
+      return;
+    }
+    const needsResolve = project.script.scenes.some(
+      (s) =>
+        (s.imageAssetId && !s.imageUrl) ||
+        (s.secondaryImageAssetId && !s.secondaryImageUrl) ||
+        (s.videoAssetId && !s.videoUrl)
+    );
+    if (!needsResolve) {
+      setResolvedProjectMedia(null);
+      return;
+    }
+    let cancelled = false;
+    void resolveSceneMediaUrls(project)
+      .then((resolved) => {
+        if (!cancelled) setResolvedProjectMedia(resolved);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEdl, project]);
+
+  const effectiveRenderProject = useMemo(() => {
+    if (resolvedProjectMedia && resolvedProjectMedia.id === project.id) {
+      return resolvedProjectMedia;
+    }
+    return project;
+  }, [project, resolvedProjectMedia]);
+
+  const activeAudioProject = useMemo(() => {
+    if (activeEdl) {
+      return edlAudioProject ?? buildEdlAudioPreviewProject(activeEdl, project.mediaAssets);
+    }
+    return effectiveRenderProject;
+  }, [activeEdl, edlAudioProject, effectiveRenderProject, project.mediaAssets]);
+
+  const totalDuration = activeEdl
+    ? Math.max(0.1, edlDurationSeconds(activeEdl))
+    : project.script.scenes.reduce((sum, sc) => sum + sc.durationSeconds, 0) || 1;
   totalDurationRef.current = totalDuration;
 
-  const projectRef = useRef(project);
-  projectRef.current = project;
+  const projectRef = useRef(activeAudioProject);
+  projectRef.current = activeAudioProject;
 
-  // Solo se vuelve a mezclar cuando cambia algo que afecta al audio: los
-  // recursos asignados, su volumen o la línea de tiempo de las escenas. Los
-  // cambios de texto no redecodifican los archivos.
-  const audioSignature = JSON.stringify({
-    narration: project.narrationAssetId ?? null,
-    music: project.musicAssetId ?? null,
-    volume: project.settings.musicVolume ?? null,
-    scenes: project.script.scenes.map(
-      (scene) =>
-        `${scene.id}:${scene.durationSeconds}:${scene.sfxAssetId ?? ''}:${scene.narrationAssetId ?? ''}`
-    ),
-    assets: (project.mediaAssets ?? [])
-      .filter((asset) => asset.type === 'audio')
-      .map((asset) => `${asset.id}:${asset.sizeBytes}`),
+  const onPlayheadChangeRef = useRef(onPlayheadChange);
+  onPlayheadChangeRef.current = onPlayheadChange;
+
+  const onPlayingChangeRef = useRef(onPlayingChange);
+  onPlayingChangeRef.current = onPlayingChange;
+
+  // Firma estructural: los faders/Mute/Solo no reconstruyen los buffers en caliente.
+  const audioSignature = AudioEngine.computeStemSignature(activeAudioProject, totalDuration);
+
+  // Sincronizar ganancias de pistas y Master con AudioEngine cuando cambian ajustes del proyecto.
+  const mixerSignature = JSON.stringify({
+    id: activeAudioProject.id,
+    edlHash: activeEdl?.deterministicHash ?? null,
+    musicVolume: activeAudioProject.settings.musicVolume ?? null,
+    audioMixer: activeAudioProject.settings.audioMixer ?? null,
+    mutes: (activeAudioProject.timeline?.tracks ?? [])
+      .filter((t) => t.type === 'audio')
+      .map((t) => `${t.id}:${t.isMuted}`),
   });
 
   useEffect(() => {
-    if (canvasRef.current) {
-      const engine = new CanvasRenderEngine(canvasRef.current);
+    const syncKey = `${activeAudioProject.id}:${activeEdl?.deterministicHash ?? 'proj'}`;
+    if (syncedProjectIdRef.current !== syncKey) {
+      syncedProjectIdRef.current = syncKey;
+      audioMixer.syncFromProject(activeAudioProject);
+    } else {
+      audioEngine.applyResolvedMixerState(resolveAudioMixerState(activeAudioProject));
+    }
+  }, [activeAudioProject, activeEdl?.deterministicHash, mixerSignature]);
+
+  useEffect(() => {
+    if (!canvasRef.current) return;
+    if (activeEdl) {
+      const edlEngine = edlEngineRef.current ?? new EdlCanvasRenderer(canvasRef.current);
+      edlEngineRef.current = edlEngine;
+      void edlEngine.preloadMedia(resolvedEdlMedia).then(() => {
+        void edlEngine.renderFrameAt(activeEdl, currentTimeRef.current, resolvedEdlMedia, {
+          mode: edlRenderMode,
+        });
+      });
+    } else {
+      const engine = engineRef.current ?? new CanvasRenderEngine(canvasRef.current);
       engineRef.current = engine;
-      void engine.preloadImages(project.script.scenes);
-      void engine.preloadVideos(project.script.scenes);
-      void engine.renderFrameAt(project, currentTimeRef.current);
+      void engine.preloadImages(effectiveRenderProject.script.scenes);
+      void engine.preloadVideos(effectiveRenderProject.script.scenes);
+      void engine.renderFrameAt(effectiveRenderProject, currentTimeRef.current);
     }
-  }, [project]);
+  }, [activeEdl, edlRenderMode, effectiveRenderProject, resolvedEdlMedia]);
 
-  const stopAudio = useCallback(() => {
-    const source = sourceRef.current;
-    sourceRef.current = null;
-    if (source) {
-      try {
-        source.stop();
-      } catch {
-        // La fuente ya estaba parada.
-      }
-      source.disconnect();
-    }
-    setAudioPlaying(false);
-  }, []);
-
-  const ensureAudioGraph = useCallback((): AudioContext | null => {
-    if (!audioCtxRef.current) {
-      if (typeof AudioContext === 'undefined') return null;
-      const ctx = new AudioContext();
-      const gain = ctx.createGain();
-      gain.gain.value = mutedRef.current ? 0 : 1;
-      gain.connect(ctx.destination);
-      audioCtxRef.current = ctx;
-      gainRef.current = gain;
-    }
-    return audioCtxRef.current;
-  }, []);
-
-  /** Arranca la mezcla desde `time` (segundos del proyecto). */
-  const startAudioAt = useCallback(
-    (time: number) => {
-      stopAudio();
-      const prepared = preparedRef.current;
-      if (!prepared) {
-        setAudioOffset(Math.max(0, time));
-        return;
-      }
-      const ctx = ensureAudioGraph();
-      const gain = gainRef.current;
-      if (!ctx || !gain) return;
-
-      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
-
-      const duration = prepared.buffer.duration;
-      const offset = Math.max(0, Math.min(time, duration - 0.001));
-      setAudioOffset(Math.max(0, offset));
-      if (time >= duration) return;
-
-      const source = ctx.createBufferSource();
-      source.buffer = prepared.buffer;
-      source.connect(gain);
-      source.onended = () => {
-        if (sourceRef.current === source) {
-          sourceRef.current = null;
-          setAudioPlaying(false);
-        }
-      };
-      source.start(0, offset);
-      sourceRef.current = source;
-      setAudioPlaying(true);
-    },
-    [ensureAudioGraph, stopAudio]
-  );
-
-  // Mezcla de audio del proyecto (misma función que usa el exportador).
+  // Preparación de stems unificados (misma función que usa VideoExporter).
   useEffect(() => {
     let cancelled = false;
     setAudioState('loading');
     setAudioError(null);
 
-    prepareProjectAudio(projectRef.current, totalDurationRef.current)
-      .then((prepared) => {
+    audioEngine
+      .prepareProject(projectRef.current, totalDurationRef.current)
+      .then(({ stems }) => {
         if (cancelled) return;
-        preparedRef.current = prepared;
-        setAudioState(prepared ? 'ready' : 'empty');
-        setAudioLabel(describePreparedAudio(prepared));
-        if (prepared && isPlayingRef.current) startAudioAt(currentTimeRef.current);
+        preparedStemsRef.current = stems.hasAnyAudio ? stems : null;
+        setAudioState(stems.hasAnyAudio ? 'ready' : 'empty');
+        setAudioLabel(describePreparedStems(stems));
+        if (stems.hasAnyAudio && isPlayingRef.current) {
+          void audioEngine.play(projectRef.current, currentTimeRef.current * 1000).then(() => {
+            if (!cancelled) setAudioPlaying(audioEngine.isPlaying);
+          });
+        }
       })
       .catch((error) => {
         if (cancelled) return;
-        preparedRef.current = null;
+        preparedStemsRef.current = null;
         setAudioState('error');
         setAudioError(
           error instanceof Error ? error.message : 'No se pudo preparar el audio de la vista previa.'
@@ -181,53 +265,118 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
     return () => {
       cancelled = true;
     };
-    // Solo se recalcula cuando cambia el audio o el punto de inicio.
-  }, [audioSignature, startAudioAt]);
+  }, [audioSignature]);
 
-  // Reproducir/pausar controla la fuente de audio; al pausar se para de verdad.
+  // Suscripción a estado real de reproducción de AudioEngine
   useEffect(() => {
-    isPlayingRef.current = isPlaying;
-    if (isPlaying) startAudioAt(currentTimeRef.current);
-    else stopAudio();
-    return () => {
-      if (!isPlayingRef.current) stopAudio();
-    };
-  }, [isPlaying, startAudioAt, stopAudio]);
+    return audioEngine.subscribePlayback((state) => {
+      setAudioPlaying(state.isPlaying);
+    });
+  }, []);
 
-  // El mute actúa sobre la ganancia real del grafo de audio.
+  // El botón de silencio del monitor actúa sobre el Master del grafo unificado.
   useEffect(() => {
-    mutedRef.current = isMuted;
-    const ctx = audioCtxRef.current;
-    const gain = gainRef.current;
-    if (ctx && gain) {
-      const now = ctx.currentTime;
-      gain.gain.cancelScheduledValues(now);
-      gain.gain.setValueAtTime(gain.gain.value, now);
-      gain.gain.linearRampToValueAtTime(isMuted ? 0 : 1, now + 0.02);
-    }
+    audioEngine.setPlayerMuted(isMuted);
   }, [isMuted]);
 
-  // Cierre: se detiene la fuente y se libera el contexto de audio.
+  // Limpieza limpia al desmontar el reproductor.
   useEffect(() => {
     return () => {
-      stopAudio();
-      const ctx = audioCtxRef.current;
-      audioCtxRef.current = null;
-      gainRef.current = null;
-      if (ctx) void ctx.close().catch(() => undefined);
+      audioEngine.stop();
+      audioEngine.setPlayerMuted(false);
+      edlEngineRef.current?.dispose();
+      edlEngineRef.current = null;
     };
-  }, [stopAudio]);
+  }, []);
+
+  const updateTime = useCallback((timeSeconds: number, notifyEditor: boolean = true) => {
+    const clamped = Math.max(0, Math.min(totalDurationRef.current, timeSeconds));
+    currentTimeRef.current = clamped;
+    setCurrentTime(clamped);
+    if (notifyEditor) {
+      onPlayheadChangeRef.current?.(Math.round(clamped * 1000));
+    }
+    return clamped;
+  }, []);
+
+  const seekTo = useCallback(
+    (timeSeconds: number, notifyEditor: boolean = true) => {
+      const clamped = updateTime(timeSeconds, notifyEditor);
+      setAudioOffset(clamped);
+      if (isPlayingRef.current) {
+        void audioEngine.seek(projectRef.current, clamped * 1000).then(() => {
+          setAudioPlaying(audioEngine.isPlaying);
+        });
+      } else {
+        audioEngine.currentPlayheadMs = clamped * 1000;
+      }
+    },
+    [updateTime]
+  );
+
+  const togglePlay = useCallback(() => {
+    void audioEngine.initContext().catch(() => undefined);
+
+    if (isPlayingRef.current) {
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      onPlayingChangeRef.current?.(false);
+      audioEngine.pause();
+      setAudioPlaying(false);
+      return;
+    }
+
+    if (currentTimeRef.current >= totalDurationRef.current) {
+      updateTime(0, true);
+      setAudioOffset(0);
+    }
+
+    isPlayingRef.current = true;
+    setIsPlaying(true);
+    onPlayingChangeRef.current?.(true);
+    const startMs = currentTimeRef.current * 1000;
+    setAudioOffset(currentTimeRef.current);
+    void audioEngine.play(projectRef.current, startMs).then(() => {
+      setAudioPlaying(audioEngine.isPlaying);
+    });
+  }, [updateTime]);
+
+  // Reacción a peticiones externas de seek desde el Timeline de ProductionStudio.
+  useEffect(() => {
+    if (
+      externalSeekSeq !== undefined &&
+      externalSeekSeq !== lastHandledSeekSeqRef.current &&
+      externalSeekMs !== undefined
+    ) {
+      lastHandledSeekSeqRef.current = externalSeekSeq;
+      seekTo(externalSeekMs / 1000, false);
+    }
+  }, [externalSeekMs, externalSeekSeq, seekTo]);
+
+  // Reacción a peticiones externas de Play/Pause desde ProductionStudio.
+  useEffect(() => {
+    if (
+      externalTogglePlaySeq !== undefined &&
+      externalTogglePlaySeq !== lastHandledToggleSeqRef.current
+    ) {
+      lastHandledToggleSeqRef.current = externalTogglePlaySeq;
+      togglePlay();
+    }
+  }, [externalTogglePlaySeq, togglePlay]);
 
   const tick = useCallback(
     (timestamp: number) => {
       if (lastTimeRef.current !== null) {
-        const delta = (timestamp - lastTimeRef.current) / 1000;
+        const rawDelta = Math.max(0, (timestamp - lastTimeRef.current) / 1000);
+        const delta = Math.min(rawDelta, 0.25);
         const next = Math.min(currentTimeRef.current + delta, totalDurationRef.current);
-        currentTimeRef.current = next;
-        setCurrentTime(next);
+        updateTime(next, true);
         if (next >= totalDurationRef.current) {
+          isPlayingRef.current = false;
           setIsPlaying(false);
-          stopAudio();
+          onPlayingChangeRef.current?.(false);
+          audioEngine.stop();
+          setAudioPlaying(false);
           return;
         }
       }
@@ -236,10 +385,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
         animFrameRef.current = requestAnimationFrame(tick);
       }
     },
-    [stopAudio]
+    [updateTime]
   );
 
+  // En Android/WebView, pausar limpiamente al perder el foco evita saltos temporales o desincronización de audio.
   useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden && isPlayingRef.current) {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        onPlayingChangeRef.current?.(false);
+        audioEngine.pause();
+        setAudioPlaying(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
     if (isPlaying) {
       lastTimeRef.current = performance.now();
       animFrameRef.current = requestAnimationFrame(tick);
@@ -258,52 +423,35 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
   }, [isPlaying, tick]);
 
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-
     let cancelled = false;
-    const draw = async () => {
-      // Los clips se buscan al instante pedido antes de dibujar el cuadro.
-      await engine.preloadVideos(project.script.scenes);
-      if (cancelled) return;
-      await engine.renderFrameAt(project, currentTime);
-    };
 
-    void draw();
+    if (activeEdl) {
+      const edlEngine = edlEngineRef.current;
+      if (!edlEngine) return;
+      const drawEdl = async () => {
+        await edlEngine.preloadMedia(resolvedEdlMedia);
+        if (cancelled) return;
+        await edlEngine.renderFrameAt(activeEdl, currentTime, resolvedEdlMedia, {
+          mode: edlRenderMode,
+        });
+      };
+      void drawEdl();
+    } else {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const draw = async () => {
+        await engine.preloadVideos(effectiveRenderProject.script.scenes);
+        if (cancelled) return;
+        await engine.renderFrameAt(effectiveRenderProject, currentTime);
+      };
+      void draw();
+    }
+
     return () => {
       cancelled = true;
     };
-  }, [currentTime, project]);
+  }, [activeEdl, currentTime, edlRenderMode, effectiveRenderProject, resolvedEdlMedia]);
 
-  const seekTo = (time: number) => {
-    const clamped = Math.max(0, Math.min(totalDurationRef.current, time));
-    currentTimeRef.current = clamped;
-    setCurrentTime(clamped);
-    setAudioOffset(clamped);
-    if (isPlayingRef.current) startAudioAt(clamped);
-  };
-
-  const togglePlay = () => {
-    // El contexto se crea dentro del gesto del usuario para que el navegador lo permita.
-    const ctx = ensureAudioGraph();
-    void ctx?.resume().catch(() => undefined);
-
-    if (isPlayingRef.current) {
-      setIsPlaying(false);
-      stopAudio();
-      return;
-    }
-
-    if (currentTimeRef.current >= totalDurationRef.current) {
-      currentTimeRef.current = 0;
-      setCurrentTime(0);
-    }
-    // El efecto de `isPlaying` arranca la fuente de audio una sola vez.
-    setIsPlaying(true);
-  };
-
-  // Atajo global de la barra espaciadora (fase 39): la app avisa por evento y el
-  // Monitor reproduce o pausa con su estado real, sin duplicar la lógica.
   const togglePlayRef = useRef(togglePlay);
   togglePlayRef.current = togglePlay;
 
@@ -314,7 +462,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
   }, []);
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
-    seekTo(parseFloat(e.target.value));
+    seekTo(parseFloat(e.target.value), true);
   };
 
   const formatTime = (secs: number) => {
@@ -332,14 +480,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
           ? 'Sin audio asignado: la vista previa es muda.'
           : `Audio: ${audioLabel} · ${audioPlaying ? `sonando desde ${formatTime(audioOffset)}` : isMuted ? 'silenciado' : 'en pausa'}`;
 
+  const displayWidth = activeEdl
+    ? activeEdl.sequence.canvas.width
+    : project.settings.resolution.width;
+  const displayHeight = activeEdl
+    ? activeEdl.sequence.canvas.height
+    : project.settings.resolution.height;
+  const displayFpsLabel = activeEdl
+    ? formatRationalFpsLabel(activeEdl.sequence.fps, activeEdl.sequence.fpsRational)
+    : formatRationalFpsLabel(project.settings.fps, project.settings.fpsRational);
+
   return (
     <div className="flex flex-col items-center bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-2xl p-4 w-full">
       {/* Canvas Viewport */}
       <div className="relative w-full aspect-video bg-slate-950 rounded-lg overflow-hidden flex items-center justify-center border border-slate-800">
         <canvas
           ref={canvasRef}
-          width={project.settings.resolution.width}
-          height={project.settings.resolution.height}
+          width={displayWidth}
+          height={displayHeight}
           className="w-full h-full object-contain"
         />
       </div>
@@ -348,7 +506,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
       <div className="w-full mt-4 flex flex-col gap-2">
         {/* Scrubber timeline */}
         <div className="flex items-center gap-3">
-          <span className="text-xs text-slate-400 font-mono w-10 text-right">
+          <span className="text-xs text-slate-400 font-mono tabular-nums w-10 text-right">
             {formatTime(currentTime)}
           </span>
           <input
@@ -356,24 +514,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
             min="0"
             max={totalDuration}
             step="0.05"
-            value={currentTime}
+            value={Math.min(currentTime, totalDuration)}
             onChange={handleSeek}
             aria-label="Posición del video"
             className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-500"
           />
-          <span className="text-xs text-slate-400 font-mono w-10">
+          <span className="text-xs text-slate-400 font-mono tabular-nums w-10">
             {formatTime(totalDuration)}
           </span>
         </div>
 
         {/* Action Buttons */}
-        <div className="flex items-center justify-between mt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 mt-1">
           <div className="flex items-center gap-2">
             <button
               onClick={togglePlay}
               data-testid="play-toggle"
               data-playing={isPlaying ? 'true' : 'false'}
-              className="p-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition-colors flex items-center justify-center"
+              className="min-h-[44px] min-w-[44px] p-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition-colors flex items-center justify-center"
               title={`${isPlaying ? 'Pausar' : 'Reproducir'} (Espacio)`}
               aria-label={isPlaying ? 'Pausar' : 'Reproducir'}
             >
@@ -381,11 +539,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
             </button>
             <button
               onClick={() => {
-                if (isPlaying) setIsPlaying(false);
-                stopAudio();
-                seekTo(0);
+                if (isPlayingRef.current) {
+                  isPlayingRef.current = false;
+                  setIsPlaying(false);
+                  onPlayingChangeRef.current?.(false);
+                }
+                audioEngine.stop();
+                setAudioPlaying(false);
+                seekTo(0, true);
               }}
-              className="p-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg transition-colors"
+              className="min-h-[44px] min-w-[44px] p-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg transition-colors flex items-center justify-center"
               title="Reiniciar"
               aria-label="Reiniciar"
             >
@@ -393,7 +556,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
             </button>
             <button
               onClick={() => setIsMuted((value) => !value)}
-              className={`p-2.5 rounded-lg transition-colors ${
+              className={`min-h-[44px] min-w-[44px] p-2.5 rounded-lg transition-colors flex items-center justify-center ${
                 isMuted
                   ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
                   : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
@@ -406,13 +569,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
             </button>
           </div>
 
-          <div className="text-xs text-slate-400 font-mono flex items-center gap-2">
-            <span className="px-2 py-1 bg-slate-800 rounded border border-slate-700">
-              {project.settings.resolution.width}x{project.settings.resolution.height}
+          <div className="text-xs text-slate-400 font-mono tabular-nums flex items-center gap-2">
+            <span>
+              {displayWidth}×{displayHeight}
             </span>
-            <span className="px-2 py-1 bg-slate-800 rounded border border-slate-700">
-              {project.settings.fps} FPS
-            </span>
+            <span aria-hidden="true">·</span>
+            <span>{displayFpsLabel}</span>
           </div>
         </div>
 
@@ -429,6 +591,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ project }) => {
         >
           {audioStatusText}
         </p>
+
+        {activeEdl && missingEdlMedia.length > 0 && (
+          <p
+            data-testid="preview-edl-missing-notice"
+            className="text-xs text-amber-300 bg-amber-950/40 border border-amber-800/60 rounded-lg px-3 py-2"
+          >
+            Recursos no disponibles en EDL ({missingEdlMedia.length}):{' '}
+            {missingEdlMedia.map((m) => m.name).join(', ')}. No se muestran archivos ficticios.
+          </p>
+        )}
       </div>
     </div>
   );

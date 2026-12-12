@@ -2,6 +2,7 @@
 import React, { useState } from 'react';
 import { Project, SourceReference } from '../types';
 import { aiEngine } from '../services/ai/aiEngine';
+import { AIParsedPayload } from '../services/ai/types';
 import {
   Search,
   Plus,
@@ -30,7 +31,7 @@ export const ResearchModule: React.FC<ResearchProps> = ({ project, onUpdateProje
   const [license, setLicense] = useState<SourceReference['license']>('CC-BY');
 
   const [isAnalyzingAI, setIsAnalyzingAI] = useState(false);
-  const [aiAnalysisResult, setAiAnalysisResult] = useState<any>(null);
+  const [aiAnalysisResult, setAiAnalysisResult] = useState<AIParsedPayload | null>(null);
 
   const handleAddSource = (e: React.FormEvent) => {
     e.preventDefault();

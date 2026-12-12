@@ -1,4 +1,5 @@
 // Tipos del dominio de Estudio Audiovisual Inteligente
+import type { EDLDocument } from './edl';
 
 export type ProjectId = string;
 
@@ -72,6 +73,10 @@ export interface Scene {
   sfxAssetId?: string;
   /** Audio de narración propio de la escena (voz TTS o audio importado). */
   narrationAssetId?: string;
+  /** Silencia el audio original embebido en el clip de vídeo de esta escena. */
+  muteOriginalAudio?: boolean;
+  /** Volumen del audio original del vídeo de la escena (0 a 2, por defecto 1). */
+  videoVolume?: number;
   /** Brillo, contraste y saturación aplicados al dibujar la escena. */
   colorGrade?: SceneColorGrade;
   /** Subtítulos editables de la escena, en orden. */
@@ -126,6 +131,74 @@ export interface ScriptModel {
   scenes: Scene[];
 }
 
+export interface ProjectAudioMixerSettings {
+  masterVolume?: number;
+  duckingEnabled?: boolean;
+  duckLevel?: number;
+  muteOriginalVideoAudio?: boolean;
+  trackVolumes?: Record<string, number>;
+  trackMutes?: Record<string, boolean>;
+  trackSolos?: Record<string, boolean>;
+}
+
+export type StudioExperienceMode = 'guided' | 'editor';
+export type GuidedWorkflowStep = 'brief' | 'media' | 'proposal';
+export type GuidedAutoDirectorProfile = 'narrative' | 'dynamic' | 'educational' | 'promotional';
+
+export interface GuidedProposalSummary {
+  generatedAt: number;
+  edlId: string;
+  deterministicHash: string;
+  profile: GuidedAutoDirectorProfile;
+  targetDurationSeconds?: number;
+  proposedDurationFrames: number;
+  fps: number;
+  fpsRational?: { num: number; den: number };
+  valid: boolean;
+  approved: boolean;
+  beatsTotal: number;
+  beatsCoveredByRealMedia: number;
+  brollOverlaysPlaced: number;
+  warningsCount: number;
+  missingResourcesCount: number;
+}
+
+export interface ApprovedEdlProposalRecord {
+  edlId: string;
+  deterministicHash: string;
+  approvedAt: number;
+  profile: GuidedAutoDirectorProfile;
+  targetDurationSeconds?: number;
+  fps: number;
+  fpsRational?: { num: number; den: number };
+  durationFrames: number;
+  edl: EDLDocument;
+}
+
+export interface AppliedEdlRecord {
+  edlId: string;
+  deterministicHash: string;
+  appliedAt: number;
+  backupVersionId?: string;
+  profile: GuidedAutoDirectorProfile;
+  fps: number;
+  fpsRational?: { num: number; den: number };
+  durationFrames: number;
+}
+
+export interface GuidedProductionState {
+  lastMode?: StudioExperienceMode;
+  currentStep?: GuidedWorkflowStep;
+  ideaPrompt?: string;
+  targetDurationSeconds?: number;
+  directorProfile?: GuidedAutoDirectorProfile;
+  styleTemplateId?: string;
+  lastProposalSummary?: GuidedProposalSummary;
+  pendingEdl?: EDLDocument;
+  approvedProposal?: ApprovedEdlProposalRecord;
+  lastAppliedEdl?: AppliedEdlRecord;
+}
+
 export interface Project {
   id: ProjectId;
   title: string;
@@ -142,11 +215,26 @@ export interface Project {
   musicAssetId?: string;
   settings: {
     fps: number;
+    fpsRational?: { num: number; den: number };
     resolution: {
       width: number;
       height: number;
     };
     aspectRatio: '16:9' | '9:16' | '1:1' | '4:5';
+    musicVolume?: number;
+    audioMixer?: ProjectAudioMixerSettings;
+    subtitleFontFamily?: string;
+    subtitleColor?: string;
+    introHookEnabled?: boolean;
+    introHookText?: string;
+    musicCategory?: string;
+    defaultTransition?: Scene['transition'];
+    geminiApiKey?: string;
+    geminiModel?: string;
+    elevenlabsApiKey?: string;
+    ttsApiKey?: string;
+    ttsVoice?: string;
+    pexelsApiKey?: string;
   };
   // Phase 7B - Multi-track timeline & professional color/audio extensions
   timeline?: {
@@ -156,6 +244,8 @@ export interface Project {
   };
   // Phase 7E - Media library folders
   folders?: MediaFolder[];
+  // Guided Production + Editor workflow persistence (Phase B+)
+  guidedProduction?: GuidedProductionState;
 }
 
 export type TrackType = 'video' | 'audio' | 'text' | 'subtitles';
@@ -170,15 +260,23 @@ export interface TimelineClip {
   startMs: number;
   durationMs: number;
   offsetMs: number; // In-point offset within media
+  sourceOutMs?: number; // Explicit out-point within source media when trimmed/looped
+  loopSource?: boolean; // Preserves EDL loopSource across Project roundtrip
   volume?: number; // 0.0 to 2.0
   speed?: number; // 0.25 to 4.0
   opacity?: number; // 0.0 to 1.0
+  fadeInSeconds?: number;
+  fadeOutSeconds?: number;
+  jCutMs?: number; // Audio pre-roll before visual clip start
+  lCutMs?: number; // Audio tail extending after visual clip end
+  muteOriginalAudio?: boolean; // Mutes embedded audio on video clips
   transform?: {
     x: number;
     y: number;
     scale: number;
     rotation: number;
   };
+  framing?: 'cover' | 'contain';
   colorAdjustments?: {
     brightness: number; // -1.0 to 1.0
     contrast: number; // 0.0 to 2.0
@@ -188,6 +286,12 @@ export interface TimelineClip {
   };
   filterPreset?: 'none' | 'cinematic' | 'documentary-warm' | 'noir' | 'vintage' | 'vivid';
   textPayload?: string;
+  textStyle?: {
+    fontSize?: number;
+    color?: string;
+    backgroundColor?: string;
+    fontFamily?: string;
+  };
   isMuted?: boolean;
   isLocked?: boolean;
   // Phase 7F - Transition and Keyframe Animations
@@ -255,7 +359,7 @@ export interface TimelineMarker {
   color: 'indigo' | 'emerald' | 'amber' | 'rose' | 'purple';
 }
 
-export interface SubtitleCue {
+export interface TimelineSubtitleCue {
   id: string;
   startMs: number;
   endMs: number;

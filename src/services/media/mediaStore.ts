@@ -30,15 +30,25 @@ export class MediaStore {
         });
       });
 
+      // Check global audio assignments
+      if (proj.narrationAssetId === assetId) totalCount++;
+      if (proj.musicAssetId === assetId) totalCount++;
+
       // Check script scenes
       const scenes = proj.script?.scenes || [];
       const asset = (proj.mediaAssets || []).find((a) => a.id === assetId);
-      if (asset) {
-        scenes.forEach((sc) => {
+      scenes.forEach((sc) => {
+        if (sc.imageAssetId === assetId) totalCount++;
+        if (sc.secondaryImageAssetId === assetId) totalCount++;
+        if (sc.videoAssetId === assetId) totalCount++;
+        if (sc.narrationAssetId === assetId) totalCount++;
+        if (sc.sfxAssetId === assetId) totalCount++;
+        if (asset) {
           if (sc.imageUrl && (sc.imageUrl === asset.url || sc.imageUrl === asset.id)) totalCount++;
+          if (sc.videoUrl && (sc.videoUrl === asset.url || sc.videoUrl === asset.id)) totalCount++;
           if (sc.audioUrl && (sc.audioUrl === asset.url || sc.audioUrl === asset.id)) totalCount++;
-        });
-      }
+        }
+      });
     }
 
     return totalCount;
