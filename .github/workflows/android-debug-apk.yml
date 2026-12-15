@@ -89,33 +89,50 @@ jobs:
           java -version
           npx cap --version
 
-      - name: Ensure Capacitor Android project & sync assets
+      - name: Sync Capacitor Android project
         run: |
-          if [ ! -f "android/gradlew" ]; then
-            if [ -d "android" ]; then
-              mkdir -p /tmp/android-preserve
-              [ -f android/app/src/main/AndroidManifest.xml ] && cp android/app/src/main/AndroidManifest.xml /tmp/android-preserve/AndroidManifest.xml
-              [ -f android/app/src/main/res/xml/file_paths.xml ] && cp android/app/src/main/res/xml/file_paths.xml /tmp/android-preserve/file_paths.xml
-              [ -f android/app/build.gradle ] && cp android/app/build.gradle /tmp/android-preserve/build.gradle
-              rm -rf android
-            fi
-            npx cap add android
-            if [ -d "/tmp/android-preserve" ]; then
-              [ -f /tmp/android-preserve/AndroidManifest.xml ] && cp /tmp/android-preserve/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
-              if [ -f /tmp/android-preserve/file_paths.xml ]; then
-                mkdir -p android/app/src/main/res/xml
-                cp /tmp/android-preserve/file_paths.xml android/app/src/main/res/xml/file_paths.xml
-              fi
-              [ -f /tmp/android-preserve/build.gradle ] && cp /tmp/android-preserve/build.gradle android/app/build.gradle
-              rm -rf /tmp/android-preserve
-            fi
+          if [ ! -f "android/gradlew" ] || [ ! -f "android/settings.gradle" ] || [ ! -f "android/build.gradle" ] || [ ! -f "android/app/build.gradle" ]; then
+            echo "::error::La estructura base del proyecto Android en android/ está incompleta."
+            exit 1
           fi
           npx cap sync android
           chmod +x android/gradlew
 
       - name: Build unsigned Android Debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        shell: bash
+        run: |
+          set -o pipefail
+          log_file="${RUNNER_TEMP:-/tmp}/gradle-assemble-debug.log"
+          max_attempts=3
+          attempt=1
+
+          while true; do
+            echo "=== Gradle assembleDebug: intento ${attempt}/${max_attempts} ==="
+            set +e
+            ./gradlew assembleDebug --no-daemon 2>&1 | tee "$log_file"
+            exit_code=$?
+            set -e
+
+            if [ "$exit_code" -eq 0 ]; then
+              break
+            fi
+
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Gradle assembleDebug falló tras ${max_attempts} intentos (código ${exit_code})."
+              exit "$exit_code"
+            fi
+
+            if grep -Eqi '(HTTP (status )?(429|502|503|504)|Received status code (429|502|503|504)|Too Many Requests|Connection reset|Read timed out|Connect timed out|SocketTimeoutException|UnknownHostException|Could not (GET|HEAD)|Connection refused|SSLHandshakeException|Temporary failure in name resolution)' "$log_file"; then
+              wait_seconds=$((attempt * 15))
+              echo "::warning::Fallo temporal de red detectado al descargar dependencias (intento ${attempt}/${max_attempts}). Esperando ${wait_seconds}s antes de reintentar..."
+              sleep "$wait_seconds"
+              attempt=$((attempt + 1))
+            else
+              echo "::error::Error de compilación o configuración no recuperable en Gradle (código ${exit_code}). No se reintenta."
+              exit "$exit_code"
+            fi
+          done
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
